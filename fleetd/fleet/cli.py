@@ -16,6 +16,7 @@ import argparse
 import getpass
 import importlib.metadata
 import os
+import shlex
 import shutil
 import socket
 import subprocess
@@ -238,6 +239,62 @@ def cmd_devices(args):
             say(f"no other devices yet; add one with: fleet devices add NAME [--ssh DEST]")
 
 
+SEAT_KEY = Path.home() / ".ssh/fleet_seat"
+SEAT_SRC = Path(os.environ.get("FLEET_SEAT_SRC", "/srv/shared/fleet-src"))  # a copy of Fleet every seat user can read
+
+
+def cmd_seat(args):
+    """Adds another Linux user's account as a seat: a device whose agents, terminal and files run as
+    them, owned by them. Run it twice: the first run sets up the hub's side and prints a sudo line for
+    the machine's side; the second (once ssh works) installs fleetd as them and adds the device."""
+    import pwd
+    me = pwd.getpwuid(os.getuid()).pw_name
+    user, name = args.user, args.name or f"{socket.gethostname()}-{args.user}"
+    try:
+        pwd.getpwnam(user)
+    except KeyError:
+        fail(f"there's no Linux user {user} here; create it first (sudo adduser {user})")
+    if user == me:
+        fail("a seat is someone else's account; yours is this hub already")
+    if any(d["name"] == name and d.get("owner") != user for d in config.devices()) or name == socket.gethostname():
+        fail(f"the name {name} is taken; pick another with --name")
+    if not SEAT_KEY.exists():  # the hub's key for seats; seat.sh lets it in from 127.0.0.1 only
+        SEAT_KEY.parent.mkdir(mode=0o700, exist_ok=True)
+        run("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", f"fleet-seat-{me}", "-f", str(SEAT_KEY))
+    ssh_config = Path.home() / ".ssh/config"
+    block = (f"\nHost {name}\n  HostName 127.0.0.1\n  Port 2222\n  User {user}\n  IdentityFile {SEAT_KEY}\n"
+             "  IdentitiesOnly yes\n  StrictHostKeyChecking accept-new\n")
+    if f"Host {name}\n" not in (ssh_config.read_text() if ssh_config.exists() else ""):
+        with ssh_config.open("a") as f:
+            f.write(block.replace("\nHost ", f"\n# Fleet seat: {user}'s account on this machine\nHost ", 1))
+        ssh_config.chmod(0o600)
+    if args.repo or not SOURCE_FILE.exists():
+        repo = find_repo(args.repo)
+    else:  # the checkout this hub was installed from
+        repo = Path(SOURCE_FILE.read_text().strip())
+    if SEAT_SRC.exists() or SEAT_SRC.parent.is_dir():  # stage this checkout where the seat user can read it
+        tmp = SEAT_SRC.with_name(SEAT_SRC.name + ".new")
+        shutil.rmtree(tmp, ignore_errors=True)
+        shutil.copytree(repo, tmp, ignore=shutil.ignore_patterns(".git", "__pycache__", ".env", "node_modules", "graphify-out"))
+        for path in [tmp, *tmp.rglob("*")]:
+            path.chmod(0o755 if path.is_dir() or os.access(path, os.X_OK) else 0o644)
+        shutil.rmtree(SEAT_SRC, ignore_errors=True)
+        tmp.rename(SEAT_SRC)
+    else:
+        fail(f"{SEAT_SRC.parent} doesn't exist; create it (sudo install -d -o {me} -m 755 {SEAT_SRC.parent})")
+    probe = run("ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", name, "true", check=False, capture=True)
+    if probe.returncode:
+        say(f"next, let the hub reach {user}: run this once, then `fleet seat add {user}` again")
+        print(f"\n    sudo sh {SEAT_SRC}/fleetd/fleet/seat.sh {user} {me}\n")
+        return
+    say(f"installing fleetd as {user}")
+    run("ssh", name, "bash", "-lc", shlex.quote(f"sh {SEAT_SRC}/install.sh"))
+    items = [d for d in config.devices() if d["name"] != name]
+    config.save_devices(items + [{"name": name, "ssh": name, "owner": user}])
+    say(f"{name} is {user}'s seat. Link their Fleet account to {user} in Settings → Users; "
+        f"they sign in to Claude once from their Terminal tab")
+
+
 def main():
     p = argparse.ArgumentParser(prog="fleet", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     installed = VERSION_FILE.read_text().strip() if VERSION_FILE.exists() else importlib.metadata.version("fleet")
@@ -264,6 +321,12 @@ def main():
     d.add_argument("name", nargs="?")
     d.add_argument("--ssh", help="ssh destination, if not the same as NAME")
     d.set_defaults(func=cmd_devices)
+    st = sub.add_parser("seat", help="add another Linux user's account as their own seat")
+    st.add_argument("action", choices=["add"])
+    st.add_argument("user", help="their Linux user name on this machine")
+    st.add_argument("--name", help="the device name (default: HOSTNAME-USER)")
+    st.add_argument("--repo", help="the Fleet checkout to install for them (default: found from the current directory)")
+    st.set_defaults(func=cmd_seat)
     args = p.parse_args()
     if args.cmd == "devices" and args.action and not args.name:
         p.error(f"fleet devices {args.action} needs a NAME")

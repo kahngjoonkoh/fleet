@@ -7,7 +7,7 @@
 <p class="muted small note-meta"><span class="kind-dot" data-kind="{{ n.kind }}"></span>{{ n.kind | capitalize }}{{ status_tag(n.status) }}
   {% if n.scope == "global" %}<span class="pill">Rule for every agent</span>{% elif not n.projects %}<span class="pill">No project</span>{% endif %}
   {% if n.date %} · {{ n.date }}{% endif %} · updated {{ n.updated }}
-  {% if user.is_admin and not editing %} · <a href="?edit=1">Edit</a>{% endif %}</p>
+  {% if n.owner == user.owner and not editing %} · <a href="?edit=1">Edit</a>{% endif %}</p>
 {% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
 {% if editing %}
 <form method="post" action="/notes/{{ note_id }}/edit" class="card narrow wide-form">

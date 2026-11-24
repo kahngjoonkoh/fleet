@@ -156,6 +156,132 @@ for (const type of ["beforeinput", "compositionstart", "compositionupdate", "com
   }, true);
 }
 
+// --- copy and paste ---------------------------------------------------------
+// Copy: select text (it is copied when you let go), Ctrl+Shift+C, Ctrl+C while something is
+// selected, or the Copy button. In tmux (agents), drag to select; tmux sends the text back as
+// OSC 52, which lands on this device's clipboard, as does Claude Code's /copy. Hold Shift (Option
+// on a Mac) to use the browser's own selection instead. On a phone, Copy with nothing selected opens
+// the screen as plain text, where the phone's own long-press selection works.
+// Paste: Ctrl+Shift+V, Cmd+V, the browser's paste, or the Paste button.
+const toast = document.getElementById("term-toast");
+let toastTimer = null;
+function note(text) {
+  toast.textContent = text;
+  toast.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { toast.hidden = true; }, 1600);
+}
+
+async function copyText(text, quiet) {
+  if (!text) return;
+  try {
+    await navigator.clipboard.writeText(text);
+    if (!quiet) note("Copied");
+  } catch {
+    // Some browsers (Safari) only allow clipboard writes right after a tap. Show the text so it can
+    // be copied by hand rather than losing it.
+    if (!quiet) openSheet(text, "Your browser blocked the clipboard. Select the text and copy it here.");
+  }
+}
+
+function copySelection() {
+  const text = term.getSelection();
+  if (!text) return openSheet(screenText());
+  copyText(text);
+  term.clearSelection();
+}
+
+async function pasteClipboard() {
+  try {
+    const text = await navigator.clipboard.readText();
+    if (text) term.paste(text);
+    else note("The clipboard is empty");
+  } catch {
+    note(touch ? "Paste blocked: long-press the terminal and choose Paste" : "Paste blocked: use Ctrl+Shift+V");
+  }
+  term.focus();
+}
+
+// Programs write this device's clipboard with OSC 52 ("52;c;BASE64"). Requests to read it ("?") are
+// ignored on purpose: nothing running on a server should read what is on your clipboard.
+term.parser.registerOscHandler(52, (data) => {
+  const b64 = data.slice(data.indexOf(";") + 1);
+  if (!b64 || b64 === "?") return true;
+  try {
+    copyText(new TextDecoder().decode(Uint8Array.from(atob(b64), (c) => c.charCodeAt(0))));
+  } catch {}
+  return true;
+});
+
+let selectionTimer = null;
+term.onSelectionChange(() => {
+  clearTimeout(selectionTimer);
+  selectionTimer = setTimeout(() => { if (term.hasSelection()) copyText(term.getSelection(), true); }, 250);
+});
+
+term.attachCustomKeyEventHandler((e) => {
+  if (e.type !== "keydown" || e.altKey || e.metaKey) return true;
+  const key = e.key.toLowerCase();
+  if (e.ctrlKey && e.shiftKey && key === "c") { e.preventDefault(); copySelection(); return false; }
+  if (e.ctrlKey && e.shiftKey && key === "v") return false;  // the browser's own paste event delivers the text
+  if (e.ctrlKey && !e.shiftKey && key === "c" && term.hasSelection()) { e.preventDefault(); copySelection(); return false; }
+  return true;
+});
+
+// The whole screen plus scrollback as plain text, joining lines the terminal wrapped.
+function screenText(maxLines = 3000) {
+  const buf = term.buffer.active;
+  const lines = [];
+  for (let i = Math.max(0, buf.length - maxLines); i < buf.length; i++) {
+    const line = buf.getLine(i);
+    if (!line) continue;
+    const text = line.translateToString(true);
+    if (line.isWrapped && lines.length) lines[lines.length - 1] += text;
+    else lines.push(text);
+  }
+  while (lines.length && !lines[lines.length - 1].trim()) lines.pop();
+  return lines.join("\n");
+}
+
+const sheet = document.getElementById("term-sheet");
+const sheetText = document.getElementById("sheet-text");
+const sheetHint = sheet.querySelector(".term-sheet-bar span");
+const sheetHintDefault = sheetHint.textContent;
+function openSheet(text, hint) {
+  sheetHint.textContent = hint || sheetHintDefault;
+  sheetText.value = text;
+  sheet.hidden = false;
+  sheetText.scrollTop = sheetText.scrollHeight;
+}
+function closeSheet() {
+  sheet.hidden = true;
+  term.focus();
+}
+document.getElementById("sheet-copy").addEventListener("click", async () => {
+  const { selectionStart: a, selectionEnd: b, value } = sheetText;
+  const text = a !== b ? value.slice(a, b) : value;
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    sheetText.focus();
+    if (a === b) sheetText.select();
+    document.execCommand("copy");
+  }
+  note("Copied");
+  closeSheet();
+});
+document.getElementById("sheet-close").addEventListener("click", closeSheet);
+sheet.addEventListener("keydown", (e) => { if (e.key === "Escape") closeSheet(); });
+
+// pointerdown + preventDefault keeps focus (and the phone keyboard) on the terminal.
+const clip = document.getElementById("term-clip");
+clip.addEventListener("pointerdown", (e) => { if (e.target.closest("button")) e.preventDefault(); });
+clip.addEventListener("click", (e) => {
+  const b = e.target.closest("button");
+  if (b?.dataset.clip === "copy") copySelection();
+  else if (b?.dataset.clip === "paste") pasteClipboard();
+});
+
 // --- key bar ----------------------------------------------------------------
 const CSI = { up: "A", down: "B", right: "C", left: "D", home: "H", end: "F" };
 const TILDE = { pgup: "5", pgdn: "6" };

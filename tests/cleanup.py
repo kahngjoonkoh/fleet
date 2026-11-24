@@ -8,6 +8,8 @@ from fleet_web import store
 
 async def fleetd(path, body=None):
     async with aiohttp.ClientSession(connector=aiohttp.UnixConnector("/run/fleet/fleetd.sock")) as s:
+        if body is None:  # reads see every project, as an admin's pages do
+            path += ("&" if "?" in path else "?") + "view=all"
         async with (s.post("http://fleetd" + path, json=body) if body is not None else s.get("http://fleetd" + path)) as r:
             return await r.json()
 

@@ -107,6 +107,61 @@ def render(request, name, status=200, **ctx):
     return web.Response(text=html, content_type="text/html", status=status)
 
 
+async def fleet_hub(app):
+    """This hub's machine name and the Linux user fleetd runs as (whose agents and brain an admin
+    account is, unless it names another). Asked once."""
+    if not app.get("hub"):
+        try:
+            h = await _fleetd_get("/health", {})
+            app["hub"] = {"host": h["host"], "user": h.get("hub_user")}
+        except (aiohttp.ClientError, OSError, TimeoutError, KeyError, ValueError):
+            return {"host": None, "user": None}
+    return app["hub"]
+
+
+async def signed_in(app, row):
+    """The session's account as a dict, plus whose it is: owner (a Linux user: their agents, projects
+    and brain) and devices (the machines and seats that are theirs). An account with no Linux user
+    owns nothing; an admin's defaults to the user fleetd runs as."""
+    if row is None:
+        return None
+    user, hub = dict(row), await fleet_hub(app)
+    user["owner"] = user["linux_user"] or (hub["user"] if user["is_admin"] else None)
+    user["hub"] = hub["host"]
+    try:
+        devices = (await _fleetd_get("/owners", {}))["devices"]  # from fleetd's config: instant, so never cached
+    except (aiohttp.ClientError, OSError, TimeoutError, KeyError, ValueError):
+        devices = []
+    user["devices"] = [d["name"] for d in devices if user["owner"] and d.get("owner") == user["owner"]]
+    return user
+
+
+def mine(request, device):
+    """Whether a device ("" is the hub) is the signed-in person's own."""
+    user = request["user"]
+    return (device or user["hub"]) in user["devices"]
+
+
+def require_mine(request, device):
+    if not mine(request, device):
+        raise web.HTTPForbidden(text="That device isn't yours.")
+
+
+def require_owner(request):
+    if not request["user"]["owner"]:
+        raise web.HTTPForbidden(text="Your account isn't linked to a Linux user yet. Ask the admin to set one in Settings → Users.")
+
+
+def my_device_default(request, device):
+    """The device a page opens on: the one asked for, else the hub for its owner, else the person's first seat."""
+    if device or mine(request, ""):
+        return device
+    devices = request["user"]["devices"]
+    if not devices:
+        raise web.HTTPForbidden(text="You have no devices in Fleet yet. Ask the admin for a seat.")
+    return devices[0]
+
+
 def is_websocket(request):
     return request.headers.get("Upgrade", "").lower() == "websocket"
 
@@ -119,7 +174,7 @@ def redirect(path):
 async def security(request, handler):
     db = request.app["db"]
     FRESH.set("no-cache" in request.headers.get("Cache-Control", ""))  # a hard reload skips fleet-web's copies
-    request["user"] = store.session_user(db, request.cookies.get(COOKIE))
+    request["user"] = await signed_in(request.app, store.session_user(db, request.cookies.get(COOKIE)))
     if request.method == "POST" or is_websocket(request):
         origin = request.headers.get("Origin") or request.headers.get("Referer", "")
         if not any(origin == o or origin.startswith(o + "/") for o in ORIGINS):
@@ -361,15 +416,9 @@ async def home(request, status=200, error=None):
         devices = (await fleetd_get("/agents"))["devices"]
     except (aiohttp.ClientError, OSError, TimeoutError, KeyError):
         devices, error = [], error or "fleetd isn't answering on this host."
+    devices = [d for d in devices if d["name"] in request["user"]["devices"]]  # each person's tab shows their own
     agents = with_brain(request.app, by_last_active([a | {"device": d["name"]} for d in devices for a in d.get("agents", [])]))
     unreachable = [d for d in devices if "error" in d]
-    if not request["user"]["is_admin"]:  # a private project's name is for admins too
-        try:
-            private = {p["name"] for p in (await fleetd_get("/projects"))["projects"] if p.get("private")}
-        except (aiohttp.ClientError, OSError, TimeoutError, KeyError):
-            agents = [a | {"project": None} for a in agents]
-        else:
-            agents = [a | {"project": None} if a.get("project") in private else a for a in agents]
     return render(request, "home.html", status=status, tab="agents", agents=agents,
                   unreachable=unreachable, error=error, now=int(time.time()), sleep_after=sleep_after(request.app["db"]))
 
@@ -378,16 +427,23 @@ AGENT_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
 TMUX_NAME = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 
 
+async def own_projects(request):
+    """The signed-in person's own projects: the only ones their agents can join."""
+    owner = request["user"]["owner"]
+    return [p for p in (await fleetd_get("/projects", **people_view(request)))["projects"] if p.get("owner") == owner]
+
+
 async def new_agent_page(request, status=200, error=None, form=None):
-    require_admin(request)
+    require_owner(request)
     try:
-        devices = [d for d in (await fleetd_get("/agents/options"))["devices"] if "error" not in d]
+        devices = [d for d in (await fleetd_get("/agents/options"))["devices"] if "error" not in d
+                   and d["name"] in request["user"]["devices"]]
     except (aiohttp.ClientError, OSError, TimeoutError, KeyError):
         devices, error = [], "fleetd isn't answering on this host."
     # Every type any device offers; the page's script narrows the list to the chosen device's.
     types = {t["id"]: t["label"] for d in devices for t in d["types"]}
     try:
-        projects = (await fleetd_get("/projects"))["projects"]
+        projects = await own_projects(request)
     except (aiohttp.ClientError, OSError, TimeoutError, KeyError):
         projects = []
     return render(request, "agent_new.html", status=status, tab="agents", devices=devices, types=types, error=error,
@@ -398,7 +454,7 @@ async def new_agent_page(request, status=200, error=None, form=None):
 
 
 async def create_agent(request):
-    require_admin(request)
+    require_owner(request)
     form = await request.post()
     values = {k: form.get(k, "").strip() for k in ("name", "device", "type", "folder", "command", "project", "new_project")}
     values["remote_control"] = "on" if form.get("remote_control") == "on" else "off"
@@ -408,8 +464,10 @@ async def create_agent(request):
     if not AGENT_NAME.match(values["name"]):
         return await new_agent_page(request, 400, "Names are 1-32 letters, digits, dashes or underscores, "
                                     "starting with a letter or digit.", values)
-    if not DEVICE_NAME.match(values["device"]):
-        return await new_agent_page(request, 400, "Pick a device.", values)
+    if not DEVICE_NAME.match(values["device"]) or not mine(request, values["device"]):
+        return await new_agent_page(request, 400, "Pick one of your devices.", values)
+    if values["project"] not in ("", "+new") and project not in {p["name"] for p in await own_projects(request)}:
+        return await new_agent_page(request, 400, "Pick one of your projects.", values)
     try:
         agent = {k: values[k] for k in ("name", "device", "type", "folder", "command")}
         result = await fleetd_post("/agents/create", {**agent, "remote_control": values["remote_control"] == "on"})
@@ -418,7 +476,7 @@ async def create_agent(request):
     if "error" in result:
         return await new_agent_page(request, 400, f"{values['device']}: {result['error']}", values)
     if values["project"] == "+new":  # a project of that name already existing just means joining it
-        if "error" not in await fleetd_post("/projects/create", {"name": project}):
+        if "error" not in await fleetd_post("/projects/create", {"name": project, "owner": request["user"]["owner"]}):
             store.audit(request.app["db"], request["user"]["email"], "project-create", project, client_ip(request))
     if PROJECT_NAME.match(project):
         await fleetd_post("/brain/home", {"device": values["device"], "agent": values["name"], "project": project})
@@ -428,11 +486,11 @@ async def create_agent(request):
 
 
 async def agent_edit_page(request, status=200, error=None):
-    require_admin(request)
     device, name = request.match_info["device"], request.match_info["name"]
+    require_mine(request, device)
     try:
         agent = next((a for a in await all_agents() if a["device"] == device and a["name"] == name), None)
-        projects = (await fleetd_get("/projects"))["projects"]
+        projects = await own_projects(request)
     except (aiohttp.ClientError, OSError, TimeoutError, KeyError):
         raise fleetd_down()
     if agent is None:
@@ -445,14 +503,14 @@ def agent_rc_changed(form):
 
 
 async def save_agent(request):
-    require_admin(request)
     device, name = request.match_info["device"], request.match_info["name"]
     if not DEVICE_NAME.match(device) or not AGENT_NAME.match(name):
         raise web.HTTPNotFound()
+    require_mine(request, device)
     form = await request.post()
     choice = form.get("project", "")
-    if choice and not PROJECT_NAME.match(choice):
-        raise web.HTTPBadRequest(text="Pick a project.")
+    if choice and (not PROJECT_NAME.match(choice) or choice not in {p["name"] for p in await own_projects(request)}):
+        raise web.HTTPBadRequest(text="Pick one of your projects.")
     new_name = form.get("name", name).strip()
     if new_name != name:
         if not AGENT_NAME.match(new_name):
@@ -473,10 +531,10 @@ async def save_agent(request):
 
 
 async def agent_action(request):
-    require_admin(request)
     device, name, action = (request.match_info[k] for k in ("device", "name", "action"))
     if not DEVICE_NAME.match(device) or not AGENT_NAME.match(name):
         raise web.HTTPNotFound()
+    require_mine(request, device)
     body, key = {"device": device, "name": name}, f"{device}/{name}"
     if key in request.app["removing"]:
         return await home(request, 409, f"{key} is being saved to the brain, then removed.")
@@ -535,14 +593,20 @@ def fleetd_down():
 
 
 def people_view(request):
-    """Private projects are for admins; everyone else's pages leave them out."""
-    return {} if request["user"]["is_admin"] else {"public": "1"}
+    """Whose brain a page shows: the signed-in person's own projects and other people's Shared ones.
+    fleetd shows Shared projects only to a request that names nobody."""
+    owner = request["user"]["owner"]
+    return {"owner": owner} if owner else {}
+
+
+def my_agents(request, agents):
+    return [a for a in agents if a["device"] in request["user"]["devices"]]
 
 
 async def projects_page(request, status=200, error=None, notice=None):
     try:
         projects = (await fleetd_get("/projects", **people_view(request)))["projects"]
-        agents, overview = await all_agents(), await fleetd_get("/brain", **people_view(request))
+        agents, overview = my_agents(request, await all_agents()), await fleetd_get("/brain", **people_view(request))
     except (aiohttp.ClientError, OSError, TimeoutError, KeyError):
         projects, agents, overview, error = [], [], {"graph": {"nodes": []}, "rules": {}}, "fleetd isn't answering on this host."
     for p in projects:
@@ -561,7 +625,7 @@ async def project_page(request, status=200, error=None, notice=None):
         raise web.HTTPNotFound()
     try:
         data = await fleetd_get(f"/projects/{name}", **people_view(request))
-        agents = [a for a in await all_agents() if a.get("project") == name]
+        agents = [a for a in my_agents(request, await all_agents()) if a.get("project") == name]
     except (KeyError, aiohttp.ContentTypeError):  # fleetd's 404 is text, not JSON
         raise web.HTTPNotFound(text=f"There's no project called {name}.")
     except (aiohttp.ClientError, OSError, TimeoutError):
@@ -576,6 +640,8 @@ async def project_page(request, status=200, error=None, notice=None):
     for node in data["graph"]["nodes"]:
         node["url"] = note_url(node["id"])
     brain_error = request.app.get("brain_error")
+    if brain_error and brain_error[1].split("/")[0] not in request["user"]["devices"]:
+        brain_error = None  # about someone else's agent
     return render(request, "project.html", status=status, tab="projects", p=data["project"],
                   overview=md.render(data["overview"], note_url), by_kind=by_kind, sessions=sessions[:12],
                   graph=data["graph"], agents=with_brain(request.app, agents), now=int(time.time()), sleep_after=sleep_after(request.app["db"]),
@@ -598,16 +664,22 @@ async def note_page(request, status=200, error=None, notice=None):
     back = [(rel.replace("_", " "), src, titles.get(src, src)) for src, rel in data["backlinks"]]
     return render(request, "note.html", status=status, tab="projects", note_id=note_id, n=n, all_projects=data["projects"],
                   body=md.render(n["body"], note_url), links=links, back=back, error=error, notice=notice,
-                  editing=request.query.get("edit") == "1" and request["user"]["is_admin"])
+                  editing=request.query.get("edit") == "1" and n.get("owner") == request["user"]["owner"])
 
 
 async def note_action(request):
-    require_admin(request)
+    require_owner(request)
     note_id = f"{request.match_info['kind']}/{request.match_info['slug']}"
     if not NOTE_ID.match(note_id):
         raise web.HTTPNotFound()
+    try:
+        found = await fleetd_get("/brain/note", id=note_id, **people_view(request))
+    except (KeyError, aiohttp.ContentTypeError):
+        raise web.HTTPNotFound(text="There's no such note.")
+    if found["note"].get("owner") != request["user"]["owner"]:
+        raise web.HTTPForbidden(text="That note isn't yours.")
     form, action = await request.post(), request.match_info["action"]
-    body = {"id": note_id}
+    body = {"id": note_id, "owner": request["user"]["owner"]}
     if action == "edit":
         body |= {"title": form.get("title", ""), "body": form.get("body", ""), "status": form.get("status", ""),
                  "scope": form.get("scope", "project"), "projects": form.getall("projects", [])}
@@ -622,12 +694,12 @@ async def note_action(request):
 
 
 async def add_rule(request):
-    require_admin(request)
+    require_owner(request)
     form = await request.post()
     title, body = form.get("title", "").strip(), form.get("body", "").strip()
     if not title:
         return await projects_page(request, 400, error="Write the rule.")
-    result = await fleetd_post("/brain/rule", {"title": title, "body": body})
+    result = await fleetd_post("/brain/rule", {"title": title, "body": body, "owner": request["user"]["owner"]})
     if "error" in result:
         return await projects_page(request, 400, error=result["error"])
     store.audit(request.app["db"], request["user"]["email"], "rule-add", result["id"], client_ip(request))
@@ -647,31 +719,35 @@ async def search_page(request):
 
 
 async def new_project_page(request, status=200, error=None, form=None):
-    require_admin(request)
+    require_owner(request)
     return render(request, "project_new.html", status=status, tab="projects", error=error, form=form or {})
 
 
 async def create_project(request):
-    require_admin(request)
+    require_owner(request)
     form = await request.post()
     name = form.get("name", "").strip()
     if not PROJECT_NAME.match(name):
         return await new_project_page(request, 400, "Project names are 1-48 lowercase letters, digits or dashes.", {"name": name})
     try:
-        result = await fleetd_post("/projects/create", {"name": name, "private": form.get("private") == "on"})
+        visibility = form.get("visibility") if form.get("visibility") in ("mine", "shared", "private") else "mine"
+        result = await fleetd_post("/projects/create", {"name": name, "private": visibility == "private",
+                                                         "shared": visibility == "shared", "owner": request["user"]["owner"]})
     except (aiohttp.ClientError, OSError, TimeoutError):
         result = {"error": "fleetd isn't answering on this host."}
     if "error" in result:
-        return await new_project_page(request, 400, result["error"], {"name": name})
+        return await new_project_page(request, 400, result["error"], {"name": name, "visibility": visibility})
     store.audit(request.app["db"], request["user"]["email"], "project-create", name, client_ip(request))
     redirect(f"/projects/{name}")
 
 
 async def project_action(request):
-    require_admin(request)
+    require_owner(request)
     name, action = request.match_info["name"], request.match_info["action"]
     if not PROJECT_NAME.match(name):
         raise web.HTTPNotFound()
+    if name not in {p["name"] for p in await own_projects(request)}:
+        raise web.HTTPForbidden(text="That project isn't yours.")
     db, notice, detail = request.app["db"], None, name
     try:
         if action == "delete":
@@ -680,23 +756,31 @@ async def project_action(request):
             new = (await request.post()).get("new", "").strip()
             result = await fleetd_post("/projects/rename", {"name": name, "new": new})
             detail = f"{name} -> {new}"
-        elif action == "private":
-            private = (await request.post()).get("private") == "1"
-            result = await fleetd_post("/projects/private", {"name": name, "private": private})
-            detail = f"{name}: {'private' if private else 'public'}"
+        elif action in ("private", "visibility"):
+            form = await request.post()
+            if action == "private":  # the older two-way switch
+                choice = "private" if form.get("private") == "1" else "mine"
+            else:
+                choice = form.get("visibility", "")
+            result = await fleetd_post("/projects/visibility", {"name": name, "visibility": choice})
+            detail = f"{name}: {choice}"
             if "error" not in result:
-                notice = "This project is public: every agent can read it." if not private else "This project is private: only its own agents can read it."
-                if private and result.get("agents"):
+                notice = {"mine": "Only you and your agents can read this project now.",
+                          "shared": "This project is shared: other people can read it on their Projects page, and every agent can read it.",
+                          "private": "This project is private: only its own agents can read it."}[choice]
+                if choice == "private" and result.get("agents"):
                     notice += f" Restart its agents to give them access: {', '.join(result['agents'])}."
-                if private and result.get("shared"):
-                    notice += f" {result['shared']} of its notes also belong to other projects, so those projects' agents can still read them."
+                if choice == "private" and result.get("in_others"):
+                    notice += f" {result['in_others']} of its notes also belong to other projects, so those projects' agents can still read them."
+                if choice == "shared" and result.get("in_others"):
+                    notice += f" {result['in_others']} of its notes also belong to unshared projects; those stay hidden from other people."
         elif action == "instructions":
             result = await fleetd_post("/projects/instructions", {"name": name})
             if "error" not in result:
                 notice = ("Updated " + "; ".join(result["changed"]) + ".") if result.get("changed") else \
                     "The agents' AGENTS.md and CLAUDE.md were already up to date."
         else:  # update the brain now from every agent in the project
-            mine = [a for a in await all_agents() if a["type"] in BRAIN_TYPES and a.get("project") == name]
+            mine = [a for a in my_agents(request, await all_agents()) if a["type"] in BRAIN_TYPES and a.get("project") == name]
             results = [await run_digest(request.app, a["device"], a["name"], force=True) for a in mine]
             errors = [r["error"] for r in results if "error" in r]
             result = {"error": errors[0]} if errors else {"ok": True}
@@ -804,6 +888,9 @@ async def save_agent_settings(request):
     return await agent_settings_page(request, saved=True)
 
 
+LINUX_USER = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+
+
 def require_admin(request):
     if not request["user"]["is_admin"]:
         raise web.HTTPForbidden(text="Admins only.")
@@ -826,7 +913,10 @@ async def create_user(request):
     if not EMAIL.match(email):
         return users_page(request, 400, error="Enter a valid email address.", email=email)
     try:
-        password = store.create_user(db, email, is_admin=form.get("admin") == "on")
+        linux_user = form.get("linux_user", "").strip()
+        if linux_user and not LINUX_USER.match(linux_user):
+            return users_page(request, 400, error="A Linux user name is lowercase letters, digits, dashes or underscores.", email=email)
+        password = store.create_user(db, email, is_admin=form.get("admin") == "on", linux_user=linux_user)
     except sqlite3.IntegrityError:
         return users_page(request, 400, error=f"{email} already has an account.", email=email)
     store.audit(db, request["user"]["email"], "user-created", email, client_ip(request))
@@ -840,7 +930,7 @@ async def user_action(request):
     if target is None:
         raise web.HTTPNotFound()
     action = request.match_info["action"]
-    if target["id"] == me["id"] and action != "reset":
+    if target["id"] == me["id"] and action not in ("reset", "linux-user"):
         return users_page(request, 400, error="You can't disable or delete your own account.")
     issued = None
     if action == "reset":
@@ -850,6 +940,12 @@ async def user_action(request):
         db.execute("DELETE FROM sessions WHERE user_id = ?", (target["id"],))
     elif action == "enable":
         db.execute("UPDATE users SET disabled = 0 WHERE id = ?", (target["id"],))
+    elif action == "linux-user":
+        linux_user = (await request.post()).get("linux_user", "").strip()
+        if linux_user and not LINUX_USER.match(linux_user):
+            return users_page(request, 400, error="A Linux user name is lowercase letters, digits, dashes or underscores.")
+        db.execute("UPDATE users SET linux_user = ? WHERE id = ?", (linux_user, target["id"]))
+        db.execute("DELETE FROM sessions WHERE user_id = ?", (target["id"],))  # what they own changed: sign in again
     elif action == "delete":
         if not target["disabled"]:
             return users_page(request, 400, error="Disable the account before deleting it.")
@@ -962,6 +1058,7 @@ async def devices_page(request):
         devices = await check_devices(request.app)
     except (aiohttp.ClientError, OSError, TimeoutError, KeyError):
         devices, error = [], "fleetd isn't answering on this host."
+    devices = [d for d in devices if d["name"] in request["user"]["devices"]]
     return render(request, "devices.html", tab="devices", error=error, devices=devices, hardware=SHOW_HARDWARE,
                   web_version=VERSION, install_cmd=f"curl -fsSL {INSTALL_URL} | sh")
 
@@ -977,6 +1074,8 @@ def terminal_target(request):
     if device and not DEVICE_NAME.match(device) or agent and not AGENT_NAME.match(agent) \
             or tmux and not TMUX_NAME.match(tmux):
         raise web.HTTPBadRequest(text="Bad device, agent or tmux session name.")
+    device = my_device_default(request, device)
+    require_mine(request, device)
     return device, agent, tmux
 
 
@@ -995,6 +1094,8 @@ def files_target(request):
     device = request.query.get("device", "")
     if device and not DEVICE_NAME.match(device):
         raise web.HTTPNotFound()
+    device = my_device_default(request, device)
+    require_mine(request, device)
     return device, request.query.get("path") or "~"
 
 
@@ -1050,19 +1151,19 @@ def parent_of(listing):
     return posixpath.dirname(listing["path"]) or "/"
 
 
-async def file_devices(app):
+async def file_devices(request):
     try:
-        return [d for d in await check_devices(app) if d["online"]]
+        return [d for d in await check_devices(request.app) if d["online"] and d["name"] in request["user"]["devices"]]
     except (aiohttp.ClientError, OSError, TimeoutError, KeyError):
         return []
 
 
 async def files_page(request, status=200, error=None, device=None, path=None):
-    require_admin(request)
+    require_owner(request)
     q_device, q_path = files_target(request)
     device, path = (device if device is not None else q_device), (path or q_path)
     hidden = request.query.get("hidden") == "1"
-    devices = await file_devices(request.app)
+    devices = await file_devices(request)
     hub = next((d["name"] for d in devices if d["local"]), "")
     listing = await fleetd_files("/files/list", device, path=path)
     if "error" in listing:
@@ -1095,7 +1196,7 @@ def preview_kind(st):
 
 
 async def file_view(request):
-    require_admin(request)
+    require_owner(request)
     device, path = files_target(request)
     st = await fleetd_files("/files/stat", device, path=path)
     if "error" in st:
@@ -1117,7 +1218,7 @@ async def file_view(request):
 
 
 async def file_edit(request):
-    require_admin(request)
+    require_owner(request)
     device, path = files_target(request)
     st = await fleetd_files("/files/stat", device, path=path)
     if "error" in st:
@@ -1131,7 +1232,7 @@ async def file_edit(request):
 async def file_raw(request):
     """The file's bytes. Shown in the page only for images, video, audio, PDFs and plain text; under a
     sandbox, so a file can never run script as Fleet. Everything else, and ?dl=1, downloads."""
-    require_admin(request)
+    require_owner(request)
     device, path = files_target(request)
     st = await fleetd_files("/files/stat", device, path=path)
     if "error" in st:
@@ -1169,7 +1270,7 @@ async def file_raw(request):
 
 
 async def file_zip(request):
-    require_admin(request)
+    require_owner(request)
     device, path = files_target(request)
     st = await fleetd_files("/files/stat", device, path=path)
     if "error" in st or not st["dir"]:
@@ -1217,7 +1318,7 @@ async def file_write(request):
     editor), or with upload=ID&step=&offset=&total=, one step of an upload sent in pieces (files.py's
     upload). The csrf token comes in X-Fleet-CSRF, checked by the security middleware. 502 means try
     again; 400 doesn't."""
-    require_admin(request)
+    require_owner(request)
     device, path = files_target(request)
     params = {"path": path} | ({"device": device} if device else {})
     if request.query.get("overwrite") == "1":
@@ -1245,11 +1346,12 @@ async def file_write(request):
 
 async def file_action(request):
     """New folder, rename and delete, from forms on the Files pages."""
-    require_admin(request)
+    require_owner(request)
     action, form = request.match_info["action"], await request.post()
     device, path, name = form.get("device", ""), form.get("path", ""), form.get("name", "")
     if device and not DEVICE_NAME.match(device):
         raise web.HTTPNotFound()
+    require_mine(request, device)
     result = await fleetd_files(f"/files/{action}", device, path=path, name=name)
     if "error" in result:
         return await files_page(request, 400, result["error"], device, path if action == "mkdir" else (posixpath.dirname(path) or "/"))
@@ -1263,10 +1365,11 @@ async def file_action(request):
 
 
 async def terminal_page(request):
-    require_admin(request)
+    require_owner(request)
     device, agent, tmux = terminal_target(request)
     try:
-        devices = [d for d in await check_devices(request.app) if d["online"] and d["info"]["fleetd"] == "active"]
+        devices = [d for d in await check_devices(request.app) if d["online"] and d["info"]["fleetd"] == "active"
+                   and d["name"] in request["user"]["devices"]]
     except (aiohttp.ClientError, OSError, TimeoutError, KeyError):
         devices = []
     hub = next((d["name"] for d in devices if d["local"]), "hub")
@@ -1276,7 +1379,7 @@ async def terminal_page(request):
 
 async def terminal_socket(request):
     """Relays the browser's terminal websocket to fleetd, which runs the shell."""
-    require_admin(request)
+    require_owner(request)
     device, agent, tmux = terminal_target(request)
     sid = request.query.get("session", "")
     if not SESSION_ID.match(sid):
@@ -1367,7 +1470,7 @@ def make_app():
     app.router.add_get("/projects/new", new_project_page)
     app.router.add_post("/projects", create_project)
     app.router.add_get("/projects/{name}", project_page)
-    app.router.add_post("/projects/{name}/{action:digest|instructions|delete|rename|private}", project_action)
+    app.router.add_post("/projects/{name}/{action:digest|instructions|delete|rename|private|visibility}", project_action)
     app.router.add_get(r"/notes/{kind}/{slug}", note_page)
     app.router.add_post(r"/notes/{kind}/{slug}/{action:edit|delete}", note_action)
     app.router.add_post("/rules", add_rule)

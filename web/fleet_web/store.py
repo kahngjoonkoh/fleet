@@ -53,6 +53,10 @@ def connect():
     db.execute("PRAGMA foreign_keys = ON")
     db.execute("PRAGMA journal_mode = WAL")
     db.executescript(SCHEMA)
+    if "linux_user" not in [r[1] for r in db.execute("PRAGMA table_info(users)")]:
+        # Which Linux user's agents, projects and brain an account is. Empty on an admin means the user
+        # fleetd runs as (the hub's owner); empty on anyone else means none yet: they see Shared projects only.
+        db.execute("ALTER TABLE users ADD COLUMN linux_user TEXT NOT NULL DEFAULT ''")
     return db
 
 
@@ -105,11 +109,11 @@ def audit(db, actor, action, detail=None, ip=None):
                (int(time.time()), actor, action, detail, ip))
 
 
-def create_user(db, email, is_admin=False):
+def create_user(db, email, is_admin=False, linux_user=""):
     """Creates an account with a one-time password and returns that password."""
     password = temp_password()
-    db.execute("INSERT INTO users (email, pw_hash, is_admin, must_change, created_at) VALUES (?, ?, ?, 1, ?)",
-               (email.strip().lower(), hash_password(password), int(is_admin), int(time.time())))
+    db.execute("INSERT INTO users (email, pw_hash, is_admin, must_change, created_at, linux_user) VALUES (?, ?, ?, 1, ?, ?)",
+               (email.strip().lower(), hash_password(password), int(is_admin), int(time.time()), linux_user or ""))
     return password
 
 
@@ -139,7 +143,7 @@ def session_user(db, token):
     if not token:
         return None
     return db.execute(
-        "SELECT s.token_hash, s.csrf, u.id, u.email, u.is_admin, u.must_change FROM sessions s "
+        "SELECT s.token_hash, s.csrf, u.id, u.email, u.is_admin, u.must_change, u.linux_user FROM sessions s "
         "JOIN users u ON u.id = s.user_id WHERE s.token_hash = ? AND s.expires_at > ? AND u.disabled = 0",
         (_token_hash(token), int(time.time()))).fetchone()
 

@@ -35,7 +35,26 @@ SSH_MUX = Path.home() / ".cache/fleet"
 
 
 async def health(request):
-    return web.json_response({"ok": True, "host": HOST})
+    return web.json_response({"ok": True, "host": HOST, "hub_user": brain.HUB_OWNER})
+
+
+def owner_of(device_name):
+    """Whose a device is: a seat's owner (a Linux user on its machine); this hub and every other
+    device belong to the user fleetd runs as."""
+    if not device_name or device_name == HOST:
+        return brain.HUB_OWNER
+    d = next((d for d in config.devices() if d["name"] == device_name), None)
+    return (d or {}).get("owner") or brain.HUB_OWNER
+
+
+async def owners(request):
+    """Every device and whose it is, from config alone (no ssh): fleet-web asks on each request."""
+    return web.json_response({"devices": [{"name": HOST, "owner": brain.HUB_OWNER}]
+                              + [{"name": d["name"], "owner": d.get("owner") or brain.HUB_OWNER} for d in config.devices()]})
+
+
+def owner_of_agent(key):
+    return owner_of(key.partition("/")[0]) if key else None
 
 
 async def run_remote(device, script, args, timeout=15):
@@ -60,7 +79,7 @@ async def run_remote(device, script, args, timeout=15):
 
 async def probe(device, hardware):
     """Runs info.py on another machine over ssh; it needs only python3 there, not Fleet."""
-    entry = {"name": device["name"], "ssh": device["ssh"], "local": False}
+    entry = {"name": device["name"], "ssh": device["ssh"], "local": False, "owner": device.get("owner") or brain.HUB_OWNER}
     r = await run_remote(device, INFO_SCRIPT, ["--hardware"] if hardware else [])
     if "error" in r:
         return entry | {"online": False, "error": r["error"]}
@@ -110,7 +129,7 @@ async def devices(request):
     local = asyncio.to_thread(info.collect, hardware)
     remote = [probe(d, hardware) for d in config.devices()]
     mine, *others = await asyncio.gather(local, *remote)
-    here = {"name": HOST, "ssh": None, "local": True, "online": True, "info": mine}
+    here = {"name": HOST, "ssh": None, "local": True, "online": True, "info": mine, "owner": brain.HUB_OWNER}
     found = [here, *others]
     statuses = await asyncio.gather(*(update_status(d.get("info", {}).get("fleetd_version")) for d in found))
     for d, status in zip(found, statuses):
@@ -134,7 +153,10 @@ async def agents_call(device, action, args=None, timeout=20):
     if device is None:
         return await asyncio.to_thread(agents.run_action, action, args or {})
     arg = base64.b64encode(json.dumps(args or {}).encode()).decode()
-    r = await run_remote(device, AGENTS_SCRIPT, [action, arg], timeout)
+    if len(arg) > 100_000:  # too long for one command-line argument (a brain writer's prompt): ride in the script itself
+        r = await run_remote(device, f"import sys as _s; _s.argv[2:] = [{arg!r}]\n".encode() + AGENTS_SCRIPT, [action], timeout)
+    else:
+        r = await run_remote(device, AGENTS_SCRIPT, [action, arg], timeout)
     return r["result"] if "result" in r else {"error": r["error"], "offline": True}
 
 
@@ -142,7 +164,8 @@ async def everywhere(action):
     """An agents.py action on this machine and every configured device, in parallel."""
     targets = [None, *config.devices()]
     results = await asyncio.gather(*(agents_call(d, action) for d in targets))
-    return [{"name": d["name"] if d else HOST, "local": d is None} | r for d, r in zip(targets, results)]
+    return [{"name": d["name"] if d else HOST, "local": d is None, "owner": owner_of(d["name"] if d else HOST)} | r
+            for d, r in zip(targets, results)]
 
 
 async def agents_list(request):
@@ -295,8 +318,12 @@ def problem(e):
 
 
 def people_view(request):
-    """Who's looking at a Projects page: fleet-web sends public=1 for anyone who isn't an admin."""
-    return brain.Viewer() if request.query.get("public") else brain.EVERYTHING
+    """Who's looking at a Projects page: fleet-web sends owner=LINUX_USER, the person signed in, who
+    sees their own projects and other people's Shared ones. A request that names nobody sees Shared
+    projects only. view=all (everything) is for Fleet's own upkeep and tests."""
+    if request.query.get("view") == "all":
+        return brain.EVERYTHING
+    return brain.Viewer(people=True, owner=request.query.get("owner") or None)
 
 
 async def projects_list(request):
@@ -332,7 +359,9 @@ async def brain_note(request):
 
 async def brain_overview(request):
     """The Projects tab: the all-projects graph and the rules for every agent."""
-    return web.json_response({"graph": brain.graph_all(people_view(request)), "rules": brain.notes(scope="global")})
+    view = people_view(request)
+    return web.json_response({"graph": brain.graph_all(view),
+                              "rules": {i: n for i, n in brain.notes(scope="global").items() if i not in view.notes}})
 
 
 async def brain_search(request):
@@ -369,18 +398,28 @@ async def give_tokens(name):
 
 
 async def projects_action(request):
-    """POST /projects/{create,delete,rename,instructions,private} with a JSON body."""
+    """POST /projects/{create,delete,rename,instructions,private,visibility} with a JSON body.
+    visibility is "mine" (the owner and their agents; the default), "shared" (other people too) or "private"."""
     action, body = request.match_info["action"], await request.json()
     try:
         if action == "create":
-            brain.create(body.get("name", ""), body.get("private"))
+            brain.create(body.get("name", ""), body.get("private"), body.get("shared"), body.get("owner"))
             return web.json_response({"ok": True})
-        if action == "private":
-            shared = brain.set_private(body.get("name", ""), body.get("private"))
+        if action == "visibility":
+            name, choice = body.get("name", ""), body.get("visibility")
+            if choice not in ("mine", "shared", "private"):
+                raise brain.Problem("Visibility is mine, shared or private.")
+            if choice != "private":
+                in_others = brain.set_private(name, False)
+                brain.set_shared(name, choice == "shared")
+                return web.json_response({"ok": True, "in_others": in_others, "agents": brain.members(name)})
+            body = {"name": name, "private": True}
+        if action in ("private", "visibility"):
+            in_others = brain.set_private(body.get("name", ""), body.get("private"))
             if body.get("private"):
                 await give_tokens(body["name"])
                 await instruct_members(body["name"])
-            return web.json_response({"ok": True, "shared": shared, "agents": brain.members(body["name"])})
+            return web.json_response({"ok": True, "in_others": in_others, "shared": in_others, "agents": brain.members(body["name"])})
         if action == "delete":
             brain.delete(body.get("name", ""))
             return web.json_response({"ok": True})
@@ -405,6 +444,8 @@ async def brain_action(request):
         if action == "writer":
             brain.set_writer(body)
         if action == "home":  # put an agent in a project (or none), and tell its folder about the brain
+            if body.get("project") and brain.project(body["project"])["owner"] != owner_of(body["device"]):
+                raise brain.Problem("An agent can only join its own person's projects.")
             brain.set_home(f"{body['device']}/{body['agent']}", body.get("project") or "")
             if body.get("project"):
                 await agents_call(find_device(body["device"]), "settings",
@@ -416,11 +457,11 @@ async def brain_action(request):
                         return web.json_response(result)
         elif action == "edit":
             brain.edit(body["id"], body.get("title", ""), body.get("body", ""), body.get("status", ""),
-                       "global" if body.get("scope") == "global" else "project", body.get("projects", []))
+                       "global" if body.get("scope") == "global" else "project", body.get("projects", []), body.get("owner"))
         elif action == "delete":
             brain.delete_note(body["id"])
         elif action == "rule":
-            return web.json_response({"ok": True, "id": brain.add_rule(body.get("title", ""), body.get("body", ""))})
+            return web.json_response({"ok": True, "id": brain.add_rule(body.get("title", ""), body.get("body", ""), body.get("owner"))})
         else:
             raise web.HTTPNotFound()
         return web.json_response({"ok": True})
@@ -461,9 +502,13 @@ async def digest(body):
             if home in body.get("hidden", ()):  # asked for on brain.sock by something not in that private project
                 return {"error": "This session's project is private and the request has no token for it. Send the "
                                  "X-Fleet-Token header, from an agent Fleet started in that project."}
-            prompt, shown = brain.writer_input(who, home, t["text"])
-            data = await brain.write(prompt, body.get("writer") or brain.writer())
-            written += [i for i in brain.apply(data, f"{who} {time.strftime('%Y-%m-%d')}", home, shown) if i not in written]
+            owner = owner_of(device_name)
+            prompt, shown = brain.writer_input(who, home, t["text"], owner)
+            if owner == brain.HUB_OWNER:
+                data = await brain.write(prompt, body.get("writer") or brain.writer())
+            else:  # someone else's session: written with their own Claude, on their seat, as them
+                data = await seat_write(device, prompt)
+            written += [i for i in brain.apply(data, f"{who} {time.strftime('%Y-%m-%d')}", home, shown, owner) if i not in written]
             offset = t["offset"]
             brain.save_offset(key, offset)
             chunks += 1
@@ -474,21 +519,36 @@ async def digest(body):
     return {"ok": True, "chunks": chunks, "notes": len(written), "written": written, "done": done}
 
 
-_hosts = {}  # hostname -> device name, learned from each device's agents.py "paths"
+async def seat_write(device, prompt):
+    """The brain writer for a session on someone else's seat: their own claude, run as them there."""
+    w = brain.writer()
+    model = w.get("model") if w.get("mode", "subscription") != "openai" and w.get("model") else "haiku"
+    r = await agents_call(device, "brain_write", {"prompt": prompt, "system": brain.WRITER_PROMPT,
+                                                  "schema": brain.WRITER_SCHEMA, "model": model}, timeout=330)
+    if "error" in r:
+        raise brain.Problem(r["error"])
+    return r["data"]
 
 
-async def device_for_host(hostname):
-    """The device name the hub uses for a machine that knows itself as `hostname`."""
-    if hostname in (HOST, "", None):
+_hosts = {}  # (owner, hostname) -> device name, learned from each device's agents.py "paths"
+
+
+async def device_for_host(hostname, owner=None):
+    """The device name the hub uses for a machine that knows itself as `hostname`, among `owner`'s
+    devices: two people's seats can share a machine, and each brain socket belongs to one person."""
+    owner = owner or brain.HUB_OWNER
+    if owner == brain.HUB_OWNER and hostname in (HOST, "", None):
         return HOST
-    if hostname not in _hosts:
+    if (owner, hostname) not in _hosts:
         for d in config.devices():
+            if (d.get("owner") or brain.HUB_OWNER) != owner:
+                continue
             where = await agents_call(d, "paths")
             if "host" in where:
-                _hosts[where["host"]] = d["name"]
-    if hostname not in _hosts:
+                _hosts[(owner, where["host"])] = d["name"]
+    if (owner, hostname) not in _hosts:
         raise brain.Problem(f"No device in Fleet is the machine {hostname}; add it with `fleet devices add`.")
-    return _hosts[hostname]
+    return _hosts[(owner, hostname)]
 
 
 async def brain_writer(request):
@@ -528,8 +588,11 @@ async def agent_folder(device_name, agent, fresh=False):
     return _folders.get(f"{device_name}/{agent}", (0, None))[1]
 
 
-def brain_app():
-    """The read-only brain agents reach through brain.sock: plain text, made for reading."""
+def brain_app(owner=None):
+    """The read-only brain agents reach through brain.sock: plain text, made for reading. Each person
+    has their own socket (brain.sock for the hub user, brain-NAME.sock for a seat's owner), so a
+    request that carries no token still reads only that person's brain."""
+    owner = owner or brain.HUB_OWNER
     def text(fn):
         async def handler(request):
             try:
@@ -544,9 +607,12 @@ def brain_app():
         return handler
 
     def viewer(r):
-        """What this request may read. Anything on a machine can reach this socket, so only a token says who's asking."""
+        """What this request may read. Anything that reaches this socket is this owner's; only a token
+        says which agent is asking. A token for someone else's agent counts for nothing here."""
         agent = brain.agent_of_token(r.headers.get("X-Fleet-Token"))
-        return brain.Viewer(brain.home_of(agent) if agent else None)
+        if agent and owner_of_agent(agent) != owner:
+            agent = None
+        return brain.Viewer(brain.home_of(agent) if agent else None, owner=owner)
 
     async def me(r):
         device_name, agent = r.match_info["device"], r.match_info["agent"]
@@ -554,12 +620,12 @@ def brain_app():
 
     async def here(r):
         """The project (and rules) for a session Fleet didn't start: by machine and folder."""
-        device_name = await device_for_host(r.query.get("host"))
+        device_name = await device_for_host(r.query.get("host"), owner)
         folder = r.query.get("folder", "")
         home, view = await project_for_folder(device_name, _tilde(folder, r.query.get("home"))), viewer(r)
         if home and home not in view.projects:
-            return brain.read_rules() + "\n" + brain.read_project(home, viewer=view)
-        return (brain.read_rules() + f"\nNo project you can read has agents working in {folder} on {device_name}. Projects:\n"
+            return brain.read_rules(view) + "\n" + brain.read_project(home, viewer=view)
+        return (brain.read_rules(view) + f"\nNo project you can read has agents working in {folder} on {device_name}. Projects:\n"
                 + brain.read_projects(view))
 
     async def save(r):
@@ -574,11 +640,13 @@ def brain_app():
         if form.get("agent"):
             device_name, _, agent = form["agent"].partition("/")
             find_device(device_name)
+            if owner_of(device_name) != owner:
+                raise brain.Problem("That agent isn't yours.")
             result = await digest({"device": device_name, "agent": agent, "force": True} | extra)
         else:
             if not form.get("file"):
                 raise brain.Problem("Say which session to save: file=PATH of its .jsonl, or agent=$FLEET_AGENT.")
-            device_name = await device_for_host(form.get("host"))
+            device_name = await device_for_host(form.get("host"), owner)
             result = await digest(extra | {"device": device_name, "path": form["file"], "force": True,
                                    "folder": _tilde(form.get("folder", ""), form.get("home"))})
         if "error" in result:
@@ -604,14 +672,14 @@ def brain_app():
     app.router.add_get("/me/{device}/{agent}", text(me))
     app.router.add_get("/here", text(here))
     app.router.add_post("/save", text(save))
-    app.router.add_get("/me/", text(lambda r: brain.read_rules() + "\n$FLEET_AGENT is empty, so Fleet didn't start you. Projects:\n"
+    app.router.add_get("/me/", text(lambda r: brain.read_rules(viewer(r)) + "\n$FLEET_AGENT is empty, so Fleet didn't start you. Projects:\n"
                                     + brain.read_projects(viewer(r))))
-    app.router.add_get("/rules", text(lambda r: brain.read_rules()))
+    app.router.add_get("/rules", text(lambda r: brain.read_rules(viewer(r))))
     app.router.add_get("/projects", text(lambda r: brain.read_projects(viewer(r))))
     app.router.add_get("/search", text(lambda r: brain.read_search(r.query.get("q", ""), r.query.get("project") or None, viewer(r))))
     app.router.add_get("/path", text(lambda r: brain.read_path(r.query.get("from", ""), r.query.get("to", ""), viewer(r))))
     app.router.add_get("/n/{kind}/{slug}", text(lambda r: brain.read_note(f"{m(r, 'kind')}/{m(r, 'slug')}", depth(r), viewer(r))))
-    app.router.add_get("/p/{name}", text(lambda r: brain.read_rules() + "\n" + brain.read_project(m(r, "name"), viewer=viewer(r))))
+    app.router.add_get("/p/{name}", text(lambda r: brain.read_rules(viewer(r)) + "\n" + brain.read_project(m(r, "name"), viewer=viewer(r))))
     app.router.add_get("/p/{name}/kind/{kind}", text(lambda r: brain.project(m(r, "name")) and brain.read_kind(m(r, "name"), m(r, "kind"), viewer(r))))
     app.router.add_get("/p/{name}/search", text(lambda r: brain.read_kind(m(r, "name"), "", viewer(r)) and brain.project(m(r, "name")) and brain.read_search(r.query.get("q", ""), m(r, "name"), viewer(r))))
     return app
@@ -633,7 +701,7 @@ async def forward_brain(device):
             await rm.wait()
             proc = await asyncio.create_subprocess_exec(
                 *base, "-N", "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=3",
-                "-R", f"{remote}:{BRAIN_SOCKET}", device["ssh"], stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+                "-R", f"{remote}:{brain_socket(device.get('owner'))}", device["ssh"], stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
             started = time.time()
             try:
                 await proc.wait()
@@ -646,11 +714,37 @@ async def forward_brain(device):
         delay = min(300, delay * 2)
 
 
+def brain_socket(owner=None):
+    """Where a person's brain socket is on the hub: brain.sock for the hub user, brain-NAME.sock for others."""
+    owner = owner or brain.HUB_OWNER
+    return BRAIN_SOCKET if owner == brain.HUB_OWNER else STATE_DIR / f"brain-{owner}.sock"
+
+
+_brain_sites = {}  # owner -> AppRunner serving their brain socket
+
+
+async def serve_brain(owner=None):
+    """Starts a person's brain socket if it isn't running. Only this user can connect; seats reach theirs through ssh."""
+    owner = owner or brain.HUB_OWNER
+    if owner in _brain_sites:
+        return
+    path = brain_socket(owner)
+    path.unlink(missing_ok=True)
+    runner = web.AppRunner(brain_app(owner))
+    await runner.setup()
+    await web.UnixSite(runner, str(path)).start()
+    os.chmod(path, 0o600)
+    _brain_sites[owner] = runner
+
+
 async def keep_forwards():
-    """One brain forward per device in config.toml, following additions and removals."""
+    """One brain forward per device in config.toml, following additions and removals, each to its
+    owner's brain socket (started here when a new person's seat appears)."""
     running = {}
     while True:
-        wanted = {(d["name"], d["ssh"]): d for d in config.devices()}
+        for d in config.devices():
+            await serve_brain(d.get("owner"))
+        wanted = {(d["name"], d["ssh"], d.get("owner") or ""): d for d in config.devices()}
         for key in list(running):
             if key not in wanted:
                 running.pop(key).cancel()
@@ -844,6 +938,7 @@ def main():
     app.router.add_get("/health", health)
     app.router.add_get("/terminal", terminal)
     app.router.add_get("/devices", devices)
+    app.router.add_get("/owners", owners)
     app.router.add_get("/update", update)
     app.router.add_get("/agents", agents_list)
     app.router.add_get("/agents/options", agents_options)
@@ -854,7 +949,7 @@ def main():
     app.router.add_post("/files/write", files_write)
     app.router.add_get("/projects", projects_list)
     app.router.add_get("/projects/{name}", project_detail)
-    app.router.add_post("/projects/{action:create|delete|rename|instructions|private}", projects_action)
+    app.router.add_post("/projects/{action:create|delete|rename|instructions|private|visibility}", projects_action)
     app.router.add_get("/brain", brain_overview)
     app.router.add_get("/brain/note", brain_note)
     app.router.add_get("/brain/search", brain_search)
@@ -871,11 +966,8 @@ def main():
         if HUB_FILE.exists():
             # Agents here read brains on this socket, and on other devices through its ssh forwards.
             # Only this user can connect.
-            BRAIN_SOCKET.unlink(missing_ok=True)
-            brain_runner = web.AppRunner(brain_app())
-            await brain_runner.setup()
-            await web.UnixSite(brain_runner, str(BRAIN_SOCKET)).start()
-            os.chmod(BRAIN_SOCKET, 0o600)
+            await serve_brain()
+            brain_runner = True
             forwards = asyncio.create_task(keep_forwards())
         stop = asyncio.Event()
         for sig in (signal.SIGTERM, signal.SIGINT):
@@ -883,7 +975,8 @@ def main():
         await stop.wait()
         if brain_runner:
             forwards.cancel()
-            await brain_runner.cleanup()
+            for runner_ in _brain_sites.values():
+                await runner_.cleanup()
         await runner.cleanup()
 
     asyncio.run(serve())

@@ -5,7 +5,7 @@
 {% block content %}
 <div class="title-row">
   <h1>Projects</h1>
-  {% if user.is_admin %}<a class="primary button" href="/projects/new">New project</a>{% endif %}
+  {% if user.owner %}<a class="primary button" href="/projects/new">New project</a>{% endif %}
 </div>
 {% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
 <form class="search-bar" action="/search"><input type="search" name="q" placeholder="Search every project's brain" aria-label="Search the brain"></form>
@@ -15,7 +15,7 @@
   {% if rules %}
   <ul class="note-list">{% for id, n in rules.items() %}<li><a href="/notes/{{ id }}">{{ n.title }}</a></li>{% endfor %}</ul>
   {% else %}<p class="muted small">None yet. Fleet adds one when you tell an agent something that applies everywhere.</p>{% endif %}
-  {% if user.is_admin %}
+  {% if user.owner %}
   <details class="add-rule"><summary class="link">Add a rule</summary>
     <form method="post" action="/rules" class="narrow">
       <input type="hidden" name="csrf" value="{{ csrf }}">
@@ -31,7 +31,7 @@
 {% for p in projects %}
 <a class="card device project-card" href="/projects/{{ p.name | urlencode }}">
   <header class="device-head">
-    <h2>{{ p.name }}{% if p.private %} <span class="pill">Private</span>{% endif %}</h2>
+    <h2>{{ p.name }}{% if p.private %} <span class="pill">Private</span>{% elif p.shared %} <span class="pill">Shared</span>{% endif %}{% if p.owner != user.owner %} <span class="pill">by {{ p.owner }}</span>{% endif %}</h2>
     {% if p.running %}<span class="status on">{{ p.running }} running</span>{% endif %}
   </header>
   <dl class="stats">

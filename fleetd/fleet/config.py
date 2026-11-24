@@ -3,6 +3,11 @@
     [[devices]]
     name = "gpu-box"
     ssh = "gpu-box" # any ssh destination: a ~/.ssh/config alias, user@host, ...
+
+    [[devices]]           # a seat: someone else's Linux account, here or on another machine
+    name = "gpu-box-alice"
+    ssh = "gpu-box-alice"
+    owner = "alice"       # their Linux user; their agents, projects and brain are theirs
 """
 
 import json
@@ -29,5 +34,6 @@ def save_devices(items):
     if set(data) - {"devices"}:
         raise SystemExit(f"fleet: {PATH} has settings besides [[devices]]; edit it by hand")
     PATH.parent.mkdir(parents=True, exist_ok=True)
-    body = "".join(f'\n[[devices]]\nname = {json.dumps(d["name"])}\nssh = {json.dumps(d["ssh"])}\n' for d in items)
+    body = "".join(f'\n[[devices]]\nname = {json.dumps(d["name"])}\nssh = {json.dumps(d["ssh"])}\n'
+                   + (f'owner = {json.dumps(d["owner"])}\n' if d.get("owner") else "") for d in items)
     PATH.write_text("# Machines shown on Fleet's Devices tab, besides this one. Edit with `fleet devices`.\n" + body)

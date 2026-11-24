@@ -15,6 +15,7 @@ import asyncio
 import hmac
 import json
 import os
+import pwd
 import re
 import secrets
 import shutil
@@ -26,6 +27,9 @@ import aiohttp
 
 DATA = Path(os.environ.get("FLEET_DATA_DIR", Path.home() / ".local/share/fleet"))
 DB_PATH = DATA / "brain.sqlite3"
+# Whose brain this is by default: the user fleetd runs as. Other people's projects and notes carry their
+# own Linux user name as owner; they reach Fleet through their seats (devices with an owner).
+HUB_OWNER = pwd.getpwuid(os.getuid()).pw_name
 MD_DIR = DATA / "brain"
 PROJECT = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
 NOTE_ID = re.compile(r"^([a-z][a-z0-9-]{0,31})/([a-z0-9][a-z0-9-]{0,95})$")
@@ -41,10 +45,11 @@ CLOSED = ("done", "fixed", "superseded", "reached")
 RULE_KINDS = {"requirement", "convention"}  # the only kinds that can be a rule for every agent
 
 SCHEMA = """
-CREATE TABLE IF NOT EXISTS projects (name TEXT PRIMARY KEY, created INTEGER NOT NULL, private INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS projects (name TEXT PRIMARY KEY, created INTEGER NOT NULL, private INTEGER NOT NULL DEFAULT 0,
+    shared INTEGER NOT NULL DEFAULT 0, owner TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS notes (id TEXT PRIMARY KEY, kind TEXT NOT NULL, title TEXT NOT NULL,
     body TEXT NOT NULL DEFAULT '', status TEXT, scope TEXT NOT NULL DEFAULT 'project', date TEXT,
-    created TEXT NOT NULL, updated TEXT NOT NULL, sources TEXT NOT NULL DEFAULT '[]');
+    created TEXT NOT NULL, updated TEXT NOT NULL, sources TEXT NOT NULL DEFAULT '[]', owner TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS links (src TEXT NOT NULL, rel TEXT NOT NULL, dst TEXT NOT NULL, PRIMARY KEY (src, rel, dst));
 CREATE INDEX IF NOT EXISTS links_dst ON links (dst);
 CREATE TABLE IF NOT EXISTS note_projects (note TEXT NOT NULL, project TEXT NOT NULL, PRIMARY KEY (note, project));
@@ -82,6 +87,12 @@ def db():
         _db.executescript(SCHEMA)
         if "private" not in [r[1] for r in _db.execute("PRAGMA table_info(projects)")]:
             _db.execute("ALTER TABLE projects ADD COLUMN private INTEGER NOT NULL DEFAULT 0")
+        if "shared" not in [r[1] for r in _db.execute("PRAGMA table_info(projects)")]:
+            _db.execute("ALTER TABLE projects ADD COLUMN shared INTEGER NOT NULL DEFAULT 0")
+        for table in ("projects", "notes"):  # everything from before owners is the hub user's
+            if "owner" not in [r[1] for r in _db.execute(f"PRAGMA table_info({table})")]:
+                _db.execute(f"ALTER TABLE {table} ADD COLUMN owner TEXT NOT NULL DEFAULT ''")
+            _db.execute(f"UPDATE {table} SET owner = ? WHERE owner = ''", (HUB_OWNER,))
         if "saved" not in [r[1] for r in _db.execute("PRAGMA table_info(digests)")]:
             _db.executescript("ALTER TABLE digests ADD COLUMN saved INTEGER; ALTER TABLE digests ADD COLUMN notes INTEGER;")
     return _db
@@ -108,14 +119,17 @@ def project(name):
     return dict(row)
 
 
-def create(name, private=False):
+def create(name, private=False, shared=False, owner=None):
+    """A project is the owner's by default: their agents read it, other people don't. Shared opens it
+    to other people (read-only on their Projects pages); private closes it to every agent but its own."""
     if not PROJECT.match(name):
         raise Problem("Project names are 1-48 lowercase letters, digits or dashes.")
     try:
-        db().execute("INSERT INTO projects (name, created, private) VALUES (?, ?, ?)", (name, int(time.time()), int(bool(private))))
+        db().execute("INSERT INTO projects (name, created, private, shared, owner) VALUES (?, ?, ?, ?, ?)",
+                     (name, int(time.time()), int(bool(private)), int(bool(shared) and not private), owner or HUB_OWNER))
     except sqlite3.IntegrityError:
         raise Problem(f"There's already a project called {name}.")
-    upsert(f"overview/{name}", "overview", name, projects=[name],
+    upsert(f"overview/{name}", "overview", name, projects=[name], owner=owner,
            body=f"{name}: Fleet fills this in from its agents' work.")
     return project(name)
 
@@ -124,28 +138,64 @@ def set_private(name, private):
     """Makes a project private or public. Returns how many of its notes also belong to other projects:
     those stay readable by agents who can read those projects."""
     project(name)
-    db().execute("UPDATE projects SET private = ? WHERE name = ?", (int(bool(private)), name))
+    db().execute("UPDATE projects SET private = ?, shared = CASE WHEN ? THEN 0 ELSE shared END WHERE name = ?",
+                 (int(bool(private)), int(bool(private)), name))
     return db().execute("SELECT count(*) FROM note_projects WHERE project = ? AND note IN "
                         "(SELECT note FROM note_projects WHERE project != ?)", (name, name)).fetchone()[0]
 
 
-class Viewer:
-    """What a caller may read: everything except private projects it isn't in, and notes that belong
-    only to those. Rules for every agent are for every agent. A note that's also in a project the caller
-    can read stays readable, without naming the private project."""
+def set_shared(name, shared):
+    """Shares a project with other people, or takes it back. Sharing makes a private project the owner's again."""
+    project(name)
+    db().execute("UPDATE projects SET shared = ?, private = CASE WHEN ? THEN 0 ELSE private END WHERE name = ?",
+                 (int(bool(shared)), int(bool(shared)), name))
 
-    def __init__(self, home=None):
-        names = [r[0] for r in db().execute("SELECT name FROM projects WHERE private")]
-        self.projects = set(names) - {home}
+
+class Viewer:
+    """What one person, or one of their agents, may read. owner is a Linux user name; every project and
+    note has one.
+
+    Within an owner's own brain nothing changed from before people: an agent reads all of its owner's
+    projects except private ones it isn't in, and a note that's also in a project it can read stays
+    readable, without naming the private project. people=True is the person themselves on the web
+    pages: all their own projects, private ones included.
+
+    Other people's projects are readable only when Shared, and another person's note only when every
+    project it's in is Shared. Rules for every agent, and notes in no project, are their owner's alone.
+    owner=None (nobody in particular) sees Shared projects only."""
+
+    def __init__(self, home=None, people=False, owner=HUB_OWNER):
+        self.owner = owner
+        rows = db().execute("SELECT name, owner, private, shared FROM projects").fetchall()
+        visible, theirs = set(), set()  # theirs: other people's projects this viewer can't read
+        for name, o, private, shared in rows:
+            if owner is not None and o == owner:
+                if people or not private or name == home:
+                    visible.add(name)
+            elif shared and not private:
+                visible.add(name)
+            else:
+                theirs.add(name)
+        self.projects = {r[0] for r in rows} - visible
+        where = {}
+        for note_id, p in db().execute("SELECT note, project FROM note_projects"):
+            where.setdefault(note_id, []).append(p)
         self.notes = set()
-        if self.projects:
-            q = ",".join("?" * len(self.projects))
-            self.notes = {r[0] for r in db().execute(
-                f"SELECT note FROM note_projects GROUP BY note HAVING SUM(project NOT IN ({q})) = 0 "
-                "AND note NOT IN (SELECT id FROM notes WHERE scope = 'global')", list(self.projects))}
+        for note_id, o, scope in db().execute("SELECT id, owner, scope FROM notes"):
+            ps = where.get(note_id, [])
+            if scope == "global" or not ps:
+                ok = o == owner
+            else:
+                ok = not any(p in theirs for p in ps) and any(p in visible for p in ps)
+            if not ok:
+                self.notes.add(note_id)
 
     def labels(self, names):
         return [p for p in names if p not in self.projects]
+
+    def writable(self):
+        """Projects this viewer's owner may file notes into: their own, never someone else's Shared ones."""
+        return {r[0] for r in db().execute("SELECT name FROM projects WHERE owner = ?", (self.owner or "",))} - self.projects
 
 
 class _Everything:
@@ -179,13 +229,14 @@ def agent_of_token(value):
 def delete(name):
     project(name)
     d = db()
+    was_in = {r[0] for r in d.execute("SELECT note FROM note_projects WHERE project = ?", (name,))}
     d.execute("DELETE FROM projects WHERE name = ?", (name,))
     d.execute("DELETE FROM homes WHERE project = ?", (name,))
     d.execute("DELETE FROM note_projects WHERE project = ?", (name,))
     # Notes that concerned only this project go with it. Shared things (tech, machines, ...) and rules
     # for every agent stay, unless nothing links to them any more once the rest is gone.
     orphans = lambda: [r[0] for r in d.execute(
-        "SELECT id FROM notes WHERE scope != 'global' AND id NOT IN (SELECT note FROM note_projects)")]
+        "SELECT id FROM notes WHERE scope != 'global' AND id NOT IN (SELECT note FROM note_projects)") if r[0] in was_in]
     for note_id in orphans():
         if note_id.split("/")[0] not in SHARED:
             delete_note(note_id)
@@ -295,7 +346,7 @@ def notes(project=None, kind=None, scope=None):
     if scope:
         where.append("scope = ?")
         args.append(scope)
-    rows = db().execute(f"SELECT id, kind, title, status, scope, date, created, updated FROM notes WHERE {' AND '.join(where)} "
+    rows = db().execute(f"SELECT id, kind, title, status, scope, date, created, updated, owner FROM notes WHERE {' AND '.join(where)} "
                         "ORDER BY kind, title COLLATE NOCASE", args)
     out = {r["id"]: dict(r) | {"projects": []} for r in rows}
     if out:
@@ -313,15 +364,16 @@ def titles(ids):
     return {r[0]: r[1] for r in db().execute(f"SELECT id, title FROM notes WHERE id IN ({q})", ids)}
 
 
-def upsert(note_id, kind, title, *, body=None, status=None, scope=None, date=None, projects=(), links=(), source=None):
-    """Adds a note or updates one: given fields replace the old ones, projects and links accumulate."""
+def upsert(note_id, kind, title, *, body=None, status=None, scope=None, date=None, projects=(), links=(), source=None, owner=None):
+    """Adds a note or updates one: given fields replace the old ones, projects and links accumulate.
+    owner applies to a new note (default: the hub user); an existing note keeps its owner."""
     d, now = db(), today()
     old = d.execute("SELECT sources FROM notes WHERE id = ?", (note_id,)).fetchone()
     if old is None:
-        d.execute("INSERT INTO notes (id, kind, title, body, status, scope, date, created, updated, sources) "
-                  "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        d.execute("INSERT INTO notes (id, kind, title, body, status, scope, date, created, updated, sources, owner) "
+                  "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                   (note_id, kind, title[:200], body or "", status, scope or "project", date, now, now,
-                   json.dumps([source] if source else [])))
+                   json.dumps([source] if source else []), owner or HUB_OWNER))
     else:
         sources = json.loads(old["sources"])
         if source and source not in sources:
@@ -340,11 +392,12 @@ def upsert(note_id, kind, title, *, body=None, status=None, scope=None, date=Non
     d.execute("INSERT INTO notes_fts (id, title, body) VALUES (?, ?, ?)", (note_id, row["title"], row["body"]))
 
 
-def edit(note_id, title, body, status, scope, projects_):
-    """A person's edit from the note page: replaces the fields and the project list outright."""
+def edit(note_id, title, body, status, scope, projects_, owner=None):
+    """A person's edit from the note page: replaces the fields and the project list outright. With an
+    owner, only that person's own projects can be chosen."""
     if note(note_id) is None:
         raise Problem("There's no such note.")
-    known = {p["name"] for p in projects()}
+    known = {p["name"] for p in projects() if owner is None or p["owner"] == owner}
     d = db()
     d.execute("UPDATE notes SET title = ?, body = ?, status = ?, scope = ?, updated = ? WHERE id = ?",
               (title.strip()[:200] or note_id, body.strip(), status.strip() or None, scope, today(), note_id))
@@ -357,9 +410,10 @@ def edit(note_id, title, body, status, scope, projects_):
     export(note_id)
 
 
-def add_rule(title, body):
+def add_rule(title, body, owner=None):
     note_id = new_id("requirement", slugify(title))
-    upsert(note_id, "requirement", title.strip(), body=body.strip(), scope="global", status="active", source="added by hand")
+    upsert(note_id, "requirement", title.strip(), body=body.strip(), scope="global", status="active", source="added by hand",
+           owner=owner)
     export(note_id)
     return note_id
 
@@ -596,8 +650,10 @@ def _line(note_id, n, show_projects=False):
     return f"- {note_id}: {n['title']}{status}{where}"
 
 
-def read_rules():
-    rows = notes(scope="global")
+def read_rules(viewer=None):
+    """The rules for every agent of one owner (the hub user's by default)."""
+    viewer = viewer or Viewer()
+    rows = {i: n for i, n in notes(scope="global").items() if i not in viewer.notes}
     if not rows:
         return "No rules for every agent yet.\n"
     out = ["# Rules for every agent", ""]
@@ -638,7 +694,7 @@ def read_project(name, agent=None, viewer=EVERYTHING):
 
 def read_me(agent, home, viewer=EVERYTHING):
     """What an agent reads at the start of a task: the rules, then its home project."""
-    out = [read_rules()]
+    out = [read_rules(viewer)]
     if home in viewer.projects:  # no token, or someone else's: don't name the project
         out.append(f"Agent {agent}'s project is private and this request has no token for it. If you are that "
                    "agent, send the X-Fleet-Token header; if $FLEET_TOKEN is empty, ask the user to restart "
@@ -656,7 +712,7 @@ def read_projects(viewer=EVERYTHING):
         if p["name"] in viewer.projects:
             continue
         overview = re.sub(r"\s+", " ", (note(f"overview/{p['name']}") or {}).get("body", "")).strip()
-        lines.append(f"- {p['name']}{' (private)' if p['private'] else ''}: {overview[:200]}")
+        lines.append(f"- {p['name']}{' (private)' if p['private'] else ' (shared)' if p.get('shared') else ''}: {overview[:200]}")
     return "\n".join(lines) + "\n" if lines else "No projects yet.\n"
 
 
@@ -764,9 +820,10 @@ WRITER_SCHEMA = {
 LISTED = 400  # notes from other projects the writer is shown, beyond the home project and shared things
 
 
-def writer_input(agent, home, text):
-    """The writer's prompt, and the ids it was shown (only those may be updated in place)."""
-    viewer = Viewer(home)  # another project's private notes never reach the writer, or this project's notes
+def writer_input(agent, home, text, owner=HUB_OWNER):
+    """The writer's prompt, and the ids it was shown (only those may be updated in place). It sees only
+    what the agent's owner can read."""
+    viewer = Viewer(home, owner=owner)  # another project's private notes never reach the writer, or this project's notes
     everything = {i: n | {"projects": viewer.labels(n["projects"])} for i, n in notes().items() if i not in viewer.notes}
     shown, lines = [], []
 
@@ -795,12 +852,12 @@ def writer_input(agent, home, text):
     return prompt, set(shown)
 
 
-def apply(ops, source, home, shown):
+def apply(ops, source, home, shown, owner=HUB_OWNER):
     """Folds a writer's result into the brain and returns the ids it wrote. A new note whose id is
     already taken by a note the writer wasn't shown gets its own id, unless it's a shared kind
     (tech, machines, ...), which is meant to be one note everywhere."""
-    viewer = Viewer(home)
-    known = {p["name"] for p in projects()} - viewer.projects
+    viewer = Viewer(home, owner=owner)
+    known = viewer.writable()  # the owner's own projects; someone else's Shared one is read-only
     # What a private project's session says stays in that project: never added to a note others can read.
     private = bool(home) and bool(db().execute("SELECT 1 FROM projects WHERE name = ? AND private", (home,)).fetchone())
     touched, written = [], []
@@ -822,7 +879,7 @@ def apply(ops, source, home, shown):
         kind = note_id.split("/")[0]
         found = note(note_id)
         if found is not None and ((note_id not in shown and kind not in SHARED) or note_id in viewer.notes
-                                  or (private and found["projects"] != [home])):
+                                  or (private and found["projects"] != [home]) or found["owner"] != owner):
             renamed[note_id] = new_id(kind, note_id.split("/", 1)[1])
             note_id = renamed[note_id]
         items.append((note_id, kind, raw))
@@ -839,24 +896,25 @@ def apply(ops, source, home, shown):
             rel = slugify(link.get("rel") or "relates-to", 32).replace("-", "_")
             links.append((rel, target))
             if note(target) is None:  # a stub, so the link has somewhere to land
-                upsert(target, target.split("/")[0], target.split("/", 1)[1].replace("-", " "), projects=mine, source=source)
+                upsert(target, target.split("/")[0], target.split("/", 1)[1].replace("-", " "), projects=mine, source=source,
+                       owner=owner)
                 touched.append(target)
         upsert(note_id, kind, raw["title"], body=raw.get("body"), status=raw.get("status") or None,
                scope="global" if raw.get("scope") == "global" and kind in RULE_KINDS and not private else None,
                date=(raw.get("date") or "")[:10] or None,
-               projects=mine, links=links, source=source)
+               projects=mine, links=links, source=source, owner=owner)
         touched.append(note_id)
         written.append(note_id)
 
     if ops.get("overview") and home:
-        upsert(f"overview/{home}", "overview", home, body=ops["overview"], projects=[home], source=source)
+        upsert(f"overview/{home}", "overview", home, body=ops["overview"], projects=[home], source=source, owner=owner)
         touched.append(f"overview/{home}")
     session = ops.get("session")
     if session and session.get("title") and written:
         sid = new_id("session", f"{today()}-{slugify(session['title'], 60)}")
         concerned = sorted({p for i in written for p in (note(i) or {}).get("projects", [])} | ({home} if home else set()))
         upsert(sid, "session", session["title"], body=session.get("summary", ""), date=today(), projects=concerned,
-               links=[("touched", i) for i in written], source=source)
+               links=[("touched", i) for i in written], source=source, owner=owner)
         touched.append(sid)
     for note_id in dict.fromkeys(touched):
         export(note_id)

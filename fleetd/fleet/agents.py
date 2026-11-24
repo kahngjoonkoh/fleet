@@ -806,9 +806,37 @@ def attach_command(name=None, tmux=None):
             f'exec /proc/$p/exe -u -S "${{FLEET_STATE_DIR:-$HOME/.local/state/fleet}}/agents/"{sock} attach -t {shlex.quote(name)}')
 
 
+def brain_write(args):
+    """The brain writer for this user's own sessions: their own claude, signed in as them, reading the
+    prompt on stdin. Run through their interactive login shell, as a terminal would, so it finds
+    claude wherever their shell's PATH puts it."""
+    workdir = os.path.expanduser("~/.local/share/fleet/writer")  # empty, so no project's CLAUDE.md is loaded
+    os.makedirs(workdir, exist_ok=True)
+    cmd = ["claude", "-p", "--model", args.get("model") or "haiku", "--setting-sources", "", "--strict-mcp-config",
+           "--tools", "", "--no-session-persistence", "--output-format", "json", "--system-prompt", args["system"],
+           "--json-schema", json.dumps(args["schema"])]
+    try:
+        p = subprocess.run([_shell(), "-l", "-i", "-c", 'command -v claude >/dev/null || { echo "claude isn\'t installed for this user" >&2; exit 127; }; exec "$@"', "sh", *cmd],
+                           input=args["prompt"], capture_output=True, text=True, timeout=300, cwd=workdir, env=_env())
+    except subprocess.TimeoutExpired:
+        raise Problem("the writer took more than 5 minutes")
+    try:
+        result = json.loads(p.stdout)
+    except ValueError:
+        tail = (p.stderr or p.stdout).strip().splitlines()
+        raise Problem(f"claude exited {p.returncode}: {tail[-1] if tail else ''}"[:300])
+    if result.get("is_error"):
+        raise Problem(f"claude: {str(result.get('result'))[:300]}")
+    data = result.get("structured_output")
+    if data is None:
+        text = result.get("result", "")
+        data = json.loads(text[text.find("{"):text.rfind("}") + 1])
+    return {"data": data}
+
+
 ACTIONS = {"list": list_agents, "options": options, "create": create, "start": start, "stop": stop, "remove": remove,
            "sleep": sleep, "wake": wake, "pin": pin, "settings": settings, "rename": rename, "paths": paths, "folder": folder, "transcript": transcript,
-           "instructions": instructions}
+           "instructions": instructions, "brain_write": brain_write}
 
 
 def run_action(action, args):

@@ -5,8 +5,8 @@
 {% block content %}
 <p class="crumbs small"><a href="/projects">Projects</a> /</p>
 <div class="title-row">
-  <h1>{{ p.name }}{% if p.private %} <span class="pill">Private</span>{% endif %}</h1>
-  {% if user.is_admin %}<a class="primary button" href="/agents/new?project={{ p.name | urlencode }}">New agent here</a>{% endif %}
+  <h1>{{ p.name }}{% if p.private %} <span class="pill">Private</span>{% elif p.shared %} <span class="pill">Shared</span>{% endif %}{% if p.owner != user.owner %} <span class="pill">by {{ p.owner }}</span>{% endif %}</h1>
+  {% if p.owner == user.owner and user.devices %}<a class="primary button" href="/agents/new?project={{ p.name | urlencode }}">New agent here</a>{% endif %}
 </div>
 <p class="muted small project-where">{{ p.agents | length }} agent{{ "" if p.agents | length == 1 else "s" }} · {{ p.notes }} notes · updated {{ p.updated or "never" }}</p>
 {% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
@@ -69,7 +69,7 @@
 <ul class="note-list card">{% for id, n in sessions %}<li><a href="/notes/{{ id }}">{{ n.title }}</a> <span class="muted small">{{ n.date }}</span></li>{% endfor %}</ul>
 {% endif %}
 
-{% if user.is_admin %}
+{% if p.owner == user.owner %}
 <section class="card project-admin">
   <h2>Brain</h2>
   <p class="muted small">Fleet updates the brain when a Claude Code or Pi agent goes quiet, and every 2 hours while one
@@ -78,7 +78,12 @@
   <div class="actions">
     <form method="post" action="/projects/{{ p.name }}/digest"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="link">Update brain now</button></form>
     <form method="post" action="/projects/{{ p.name }}/instructions"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="link">Update its agents' AGENTS.md</button></form>
-    <form method="post" action="/projects/{{ p.name }}/private"{% if p.private %} data-confirm="Make {{ p.name }} public? Every agent will be able to read its brain."{% endif %}><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="private" value="{{ '0' if p.private else '1' }}"><button class="link">{{ "Make public" if p.private else "Make private" }}</button></form>
+    {% set vis = "private" if p.private else "shared" if p.shared else "mine" %}
+    {% for value, label, confirm in (("mine", "Only you and your agents", "Make " ~ p.name ~ " readable by you and all your agents only?"),
+                                      ("shared", "Share with other people", "Share " ~ p.name ~ "? Other people with Fleet accounts will be able to read its brain."),
+                                      ("private", "Make private", "Make " ~ p.name ~ " private? Only its own agents will read its brain.")) if value != vis %}
+    <form method="post" action="/projects/{{ p.name }}/visibility"{% if value != "mine" or p.private %} data-confirm="{{ confirm }}"{% endif %}><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="visibility" value="{{ value }}"><button class="link">{{ label }}</button></form>
+    {% endfor %}
     <form method="post" action="/projects/{{ p.name }}/delete" data-confirm="Delete project {{ p.name }}? Notes that concern only it go too; shared ones stay. Its agents keep running, in no project.">
       <input type="hidden" name="csrf" value="{{ csrf }}"><button class="link danger">Delete project</button></form>
   </div>

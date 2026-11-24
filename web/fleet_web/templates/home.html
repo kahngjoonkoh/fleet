@@ -4,7 +4,7 @@
 {% block content %}
 <div class="title-row">
   <h1>Agents</h1>
-  {% if user.is_admin %}<a class="primary button" href="/agents/new">New agent</a>{% endif %}
+  {% if user.devices %}<a class="primary button" href="/agents/new">New agent</a>{% endif %}
 </div>
 <div data-live="agents">
 {% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
@@ -20,7 +20,7 @@
 {% elif not error %}
 <section class="card empty">
   <p><strong>No agents yet.</strong></p>
-  <p class="muted">{% if user.is_admin %}Start one on any connected machine with New agent. It keeps running when you close this page.{% else %}Agents an admin starts show up here.{% endif %}</p>
+  <p class="muted">{% if user.devices %}Start one on any of your machines with New agent. It keeps running when you close this page.{% else %}Your account has no machine in Fleet yet. Ask the admin for a seat.{% endif %}</p>
 </section>
 {% endif %}
 </div>

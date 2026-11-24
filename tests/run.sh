@@ -12,7 +12,12 @@ set -u
 cd "$(dirname "$0")"
 REMOTE=${FLEET_TEST_REMOTE:-e4}
 HUB=$(hostname)
-FREE="agents sleep terminal speed_and_rename projects project_field files private"
+# The multi-user test's seat: by default the first device in config.toml that has an owner.
+first_seat() { python3 -c 'import tomllib,os,sys; p=os.path.expanduser("~/.config/fleet/config.toml")
+d=[x for x in (tomllib.load(open(p,"rb")).get("devices",[]) if os.path.exists(p) else []) if x.get("owner")]
+print(d[0][sys.argv[1]] if d else "")' "$1"; }
+SEAT=${FLEET_TEST_SEAT:-$(first_seat name)}; SEAT_USER=${FLEET_TEST_SEAT_USER:-$(first_seat owner)}
+FREE="agents sleep terminal speed_and_rename projects project_field files private multiuser"
 paid=""; tests=""
 for a in "$@"; do [ "$a" = "--paid" ] && paid=brain_paid || tests="$tests $a"; done
 [ -n "$tests" ] || tests="$FREE"
@@ -25,14 +30,17 @@ HUB_DIRS="fleet-test-mf-hub fleet-test-files fleet-test-pv fleet-test-pv-o"
 dirs() { # create|remove
   if [ "$1" = create ]; then
     ssh "$REMOTE" "cd ~/.cache && mkdir -p $REMOTE_DIRS" && (cd ~/.cache && mkdir -p $HUB_DIRS)
+    [ -z "$SEAT" ] || ssh "$SEAT" "mkdir -p ~/.cache/fleet-test-mu" 2>/dev/null || true  # the multi-user test's folder, as the seat user
   else
     ssh "$REMOTE" "cd ~/.cache && rm -rf $REMOTE_DIRS; cd ~/.claude/projects 2>/dev/null && rm -rf -- -home-*--cache-fleet-test-*"
     (cd ~/.cache && rm -rf $HUB_DIRS); (cd ~/.claude/projects 2>/dev/null && rm -rf -- -home-*--cache-fleet-test-*)
+    [ -z "$SEAT" ] || ssh "$SEAT" "rm -rf ~/.cache/fleet-test-mu" 2>/dev/null || true
     # Fleet marks Claude agents' folders trusted in ~/.claude.json; drop the test folders' entries.
     ssh "$REMOTE" python3 - < untrust.py; python3 - < untrust.py
   fi
 }
-in_web() { docker exec -i -e FLEET_TEST_REMOTE="$REMOTE" -e FLEET_TEST_HUB="$HUB" fleet-web python - < "$1"; }
+in_web() { docker exec -i -e FLEET_TEST_REMOTE="$REMOTE" -e FLEET_TEST_HUB="$HUB" -e FLEET_TEST_SEAT="$SEAT" \
+  -e FLEET_TEST_SEAT_USER="$SEAT_USER" fleet-web python - < "$1"; }
 
 dirs create
 trap 'dirs remove' EXIT

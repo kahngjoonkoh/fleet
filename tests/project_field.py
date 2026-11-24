@@ -23,7 +23,7 @@ async def main():
         r = await s.get(B + "/settings/account", headers=H); csrf = re.search(r'name="csrf" value="([^"]+)"', await r.text()).group(1)
         post = lambda path, data: s.post(B + path, data={"csrf": csrf, **data}, headers={**H, "Origin": O}, allow_redirects=False)
         body = await (await s.get(B + "/agents/new", headers=H)).text()
-        existing = [p["name"] for p in (await fleetd("/projects"))["projects"]]
+        existing = [p["name"] for p in (await fleetd("/projects?view=all"))["projects"]]
         chips = re.findall(r'name="project" value="([^"]*)"', body)
         ok("Project choices: None, every project, then + New project", chips == [""] + existing + ["+new"], chips)
         ok("New project name field", 'name="new_project"' in body)
@@ -49,7 +49,7 @@ async def main():
            not any(a["name"] == "fleet-test-np" for d in (await fleetd("/agents"))["devices"] for a in d.get("agents", [])))
         r = await post("/agents", {"name": "fleet-test-np", "device": REMOTE, "type": "shell", "folder": "~/.cache/fleet-test-pf2",
                                    "project": "+new", "new_project": "fleet-test-np"})
-        names = [p["name"] for p in (await fleetd("/projects"))["projects"]]
+        names = [p["name"] for p in (await fleetd("/projects?view=all"))["projects"]]
         ok("+ New project creates it and puts the agent in it", r.status == 303 and "fleet-test-np" in names
            and await project_of("fleet-test-np") == "fleet-test-np", r.status)
         r = await post("/agents", {"name": "fleet-test-np2", "device": REMOTE, "type": "shell", "folder": "~/.cache/fleet-test-pf2",

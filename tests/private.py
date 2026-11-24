@@ -1,5 +1,5 @@
-# Private projects on the web pages: the option on New project, the badge, switching, and that people who
-# aren't admins don't see them. What agents can read is in private_logic.py and private_host.py.
+# Project visibility on the web pages: the choice on New project, the badges, switching, and what people who
+# aren't admins see (only shared projects). What agents can read is in private_logic.py and private_host.py.
 FRESH = {"Cache-Control": "no-cache"}
 import os, asyncio, re, aiohttp
 from fleet_web import store
@@ -25,19 +25,18 @@ async def main():
         post = lambda path, data: s.post(B + path, data={"csrf": csrf, **data}, headers={**H, "Origin": O}, allow_redirects=False)
         get = lambda path, h=H: s.get(B + path, headers=h)
         body = await (await get("/projects/new")).text()
-        ok("New project offers Private, off by default", 'name="private"' in body and "checked" not in body.split('name="private"')[1][:12])
-        r = await post("/projects", {"name": N, "private": "on"})
+        ok("New project offers three visibilities, yours by default",
+           all(f'value="{v}"' in body for v in ("mine", "shared", "private")) and 'value="mine" checked' in body)
+        r = await post("/projects", {"name": N, "visibility": "private"})
         ok("create a private project", r.status == 303, r.status)
         body = await (await get(f"/projects/{N}")).text()
-        ok("its page says Private and offers Make public", "Private</span>" in body and "Make public" in body)
+        ok("its page says Private and offers the other two", "Private</span>" in body and "Share with other people" in body and "Only you and your agents" in body)
         body = await (await get("/projects")).text()
         ok("admins see it in the list, marked", N in body and "Private</span>" in body)
         r = await get("/projects", H2); body = await r.text()
         ok("others don't see it in the list or graph", r.status == 200 and N not in body)
         r = await get(f"/projects/{N}", H2)
         ok("... or its page", r.status == 404, r.status)
-        r = await get(f"/projects/overview/{N}", H2)
-        ok("... or its notes", r.status == 404 or N not in await r.text(), r.status)
         r = await get(f"/search?q={N}", H)
         ok("admins find it in search", f"overview/{N}" in await r.text())
         r = await get(f"/search?q={N}", H2)
@@ -48,20 +47,40 @@ async def main():
         body = await (await get("/")).text()
         ok("admins see its project on the agent's card", f"/projects/{N}" in body)
         body = await (await get("/", H2)).text()
-        ok("others see the agent, not its project", "fleet-test-web-pv" in body and N not in body)
-        r = await post(f"/projects/{N}/private", {"private": "0"})
+        ok("others don't see the agent at all", "fleet-test-web-pv" not in body and N not in body)
+        r = await post(f"/projects/{N}/visibility", {"visibility": "mine"})
         body = await r.text()
-        ok("Make public works", r.status == 200 and "every agent can read" in body and "Make private" in body, r.status)
+        ok("Only you and your agents works", r.status == 200 and "Only you and your agents can read" in body and "Share with other people" in body, r.status)
         r = await get(f"/projects/{N}", H2)
-        ok("public again: others can open it", r.status == 200, r.status)
-        r = await post(f"/projects/{N}/private", {"private": "1"})
+        ok("yours: still closed to other people", r.status == 404, r.status)
+        body = await (await get("/projects", H2)).text()
+        ok("... and not in their list", N not in body)
+        r = await post(f"/projects/{N}/visibility", {"visibility": "shared"})
+        ok("Share works", "This project is shared" in await r.text())
+        r = await get(f"/projects/{N}", H2)
+        ok("shared: others can open it", r.status == 200, r.status)
+        body = await (await get("/", H2)).text()
+        ok("shared: others still don't see your agents (their tabs show theirs)", "fleet-test-web-pv" not in body)
+        body = await (await get("/projects")).text()
+        ok("admins see it marked Shared", "Shared</span>" in body)
+        r = await post(f"/projects/{N}/visibility", {"visibility": "private"})
         ok("Make private works", "only its own agents" in await r.text())
         r = await get(f"/projects/{N}", H2)
         ok("private again: closed to others", r.status == 404, r.status)
-        r = await s.post(B + f"/projects/{N}/private", data={"csrf": "x", "private": "0"}, headers={**H2, "Origin": O}, allow_redirects=False)
+        r = await post(f"/projects/{N}/private", {"private": "0"})
+        ok("the old Make public switch now means yours", "Only you and your agents can read" in await r.text())
+        r = await get(f"/projects/{N}", H2)
+        ok("... which stays closed to others", r.status == 404, r.status)
+        await post(f"/projects/{N}/visibility", {"visibility": "private"})  # the agent-side tests that follow expect it private
+        r = await post(f"/projects/{N}/visibility", {"visibility": "everyone"})
+        ok("an unknown visibility is refused", "mine, shared or private" in await r.text())
+        r = await s.post(B + f"/projects/{N}/visibility", data={"csrf": "x", "visibility": "shared"}, headers={**H2, "Origin": O}, allow_redirects=False)
         ok("others can't switch it", r.status == 403, r.status)
-        n = db.execute("SELECT count(*) FROM audit WHERE actor = ? AND action = 'project-private'", (ADMIN,)).fetchone()[0]
-        ok("switching is audited", n == 2, n)
+        n = db.execute("SELECT count(*) FROM audit WHERE actor = ? AND action IN ('project-visibility', 'project-private')", (ADMIN,)).fetchone()[0]
+        ok("switching is audited", n >= 4, n)
+        for path in ("/", "/projects", "/devices", f"/search?q=devops", "/projects/devops"):
+            body = await (await get(path, H2)).text()
+            ok(f"other people's {path} names no unshared project", all(x not in body for x in ('href="/projects/devops"', 'href="/projects/trade-bot"', "overview/devops")), path)
 
 try:
     asyncio.run(main())

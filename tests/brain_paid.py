@@ -75,9 +75,9 @@ async def main():
             await asyncio.sleep(15)
         ok("brain updated from the conversation", m is not None and int(m.group(1)) > 0, m.group(0) if m else body[:300])
 
-        a = (await fleetd("/projects/fleet-test-a"))["notes"]
-        b = (await fleetd("/projects/fleet-test-b"))["notes"]
-        rules = (await fleetd("/brain"))["rules"]
+        a = (await fleetd("/projects/fleet-test-a?view=all"))["notes"]
+        b = (await fleetd("/projects/fleet-test-b?view=all"))["notes"]
+        rules = (await fleetd("/brain?view=all"))["rules"]
         ok("A has the Redis decision", any(n["kind"] == "decision" and "redis" in n["title"].lower() for n in a.values()), list(a))
         ok("B got its own requirement from A's agent", any("export" in n["title"].lower() or "03:00" in n["title"] for n in b.values()), list(b))
         ok("the migrations rule is a rule for every agent", any("migration" in n["title"].lower() for n in rules.values()), list(rules))

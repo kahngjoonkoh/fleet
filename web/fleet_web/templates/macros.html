@@ -24,7 +24,7 @@
     {% endif %}
     <span class="when" title="Last active">{% if p and p.busy and a.state == "running" %}running a task{% elif not la %}not yet{% elif now - la < 60 %}now{% else %}{{ (now - la) | duration }} ago{% endif %}</span>
     {% if a.lazy %}
-    {% if user.is_admin %}
+    {% if a.device in user.devices %}
     <form method="post" action="/agents/{{ a.device | urlencode }}/{{ a.name | urlencode }}/{{ 'unpin' if a.pinned else 'pin' }}" class="pin-form">
       <input type="hidden" name="csrf" value="{{ csrf }}">
       <button class="pin{{ ' on' if a.pinned }}" aria-pressed="{{ 'true' if a.pinned else 'false' }}"
@@ -53,10 +53,10 @@
     {% endif %}</dd>{% endif %}
     <dt>Sleep</dt><dd>{% if a.state == "asleep" %}Wakes when opened{% elif not a.lazy %}Never; it can't resume{% elif a.pinned %}Only when you press Sleep; pinned{% elif not sleep_after %}Off in Settings{% else %}After {{ sleep_after | minutes }} idle{% endif %}</dd>
   </dl>
-  {% if user.is_admin and a.remove_error %}<p class="error small">{{ a.remove_error }}</p>{% endif %}
-  {% if user.is_admin and a.removing %}
+  {% if a.device in user.devices and a.remove_error %}<p class="error small">{{ a.remove_error }}</p>{% endif %}
+  {% if a.device in user.devices and a.removing %}
   <p class="muted small">Saving what {{ a.name }} said since the last brain update; it's removed once that's done.</p>
-  {% elif user.is_admin %}
+  {% elif a.device in user.devices %}
   {% set base = "/agents/" ~ (a.device | urlencode) ~ "/" ~ (a.name | urlencode) %}
   {# Said something the brain hasn't read yet: Remove asks whether to save it first (app.js). #}
   {% set b = a.brain or {} %}
