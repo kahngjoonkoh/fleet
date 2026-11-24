@@ -41,7 +41,7 @@ install to also show CPU, memory, disk and GPUs.
 ## Agents
 
 An admin starts an agent from the Agents tab: a name, a device, a folder, and what to run (Claude
-Code, Codex, Pi, a shell or any command; only what's installed on that device is offered). Each agent
+Code, Codex, Pi, opencode, a shell or any command; only what's installed on that device is offered). Each agent
 runs as its own systemd user unit, `fleet-agent@NAME`, holding its own tmux server, so it keeps
 running when the browser, ssh, fleetd or the hub goes away, and one agent failing doesn't touch the
 others. Open it from the tab to work in it; closing the page only detaches.
@@ -116,6 +116,12 @@ pi ([script](skills/install-pi.sh)):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/kahngjoonkoh/fleet/main/skills/install-pi.sh | sh
+```
+
+opencode ([script](skills/install-opencode.sh)), `/fleet-pull` only for now:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/kahngjoonkoh/fleet/main/skills/install-opencode.sh | sh
 ```
 
 ## License

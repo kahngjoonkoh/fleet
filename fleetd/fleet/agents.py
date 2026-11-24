@@ -47,6 +47,9 @@ TYPES = {
     "codex": {"label": "Codex", "bin": "codex", "start": "codex", "resume": "codex resume --last", "lazy": True},
     # --session-id creates the session the first time and reopens it after.
     "pi": {"label": "Pi", "bin": "pi", "start": "pi --session-id {id}", "resume": "pi --session-id {id}", "lazy": True},
+    # --session creates the session the first time and reopens it after; opencode's ids start with "ses".
+    "opencode": {"label": "opencode", "bin": "opencode", "start": "opencode --session ses_{id}",
+                 "resume": "opencode --session ses_{id}", "lazy": True},
     "shell": {"label": "Shell"},
     "custom": {"label": "Custom command"},
 }
