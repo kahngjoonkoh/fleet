@@ -156,6 +156,56 @@ for (const type of ["beforeinput", "compositionstart", "compositionupdate", "com
   }, true);
 }
 
+// --- phone keyboards --------------------------------------------------------
+// Phone keyboards (Samsung, Gboard) edit a whole word at a time: they compose it, then rewrite it as
+// you type on, pick a suggestion or autocorrect. xterm.js works out what changed by deleting the old
+// text from the new ("ssh u".replace("ssh", "")), which goes wrong once the keyboard rewrites the word,
+// and it resends it: "ssh ubuntu@" arrived as "h ubuntu@su@h ubuntu@ssu@h…". So on touch screens the
+// text edits are handled here instead: before each edit, note the field's text; after it, send what
+// changed (a backspace for each character removed, then the new characters). Composing Korean works
+// the same way (ㅎ, then 하 replacing it, then 한). Keys the keyboard sends as real key presses (Enter,
+// Backspace on an empty field, the key bar) still go through xterm.
+if (touch) {
+  const field = term.textarea;
+  let before = "";
+  const chars = (s) => Array.from(s);  // whole characters, so an emoji isn't split in two
+  function sendEdit() {
+    const a = chars(before), b = chars(field.value);
+    let same = 0;
+    while (same < a.length && same < b.length && a[same] === b[same]) same++;
+    before = field.value;
+    const typed = b.slice(same).join("");
+    const out = "\x7f".repeat(a.length - same) + typed.replace(/\r?\n/g, "\r");
+    if (out) send(applyMods(out));
+    // A line break ends the line: start the next one with an empty field.
+    if (/\n/.test(typed)) { field.value = ""; before = ""; }
+  }
+  const resync = () => setTimeout(() => { before = field.value; });
+  for (const type of ["keydown", "beforeinput", "input", "compositionstart", "compositionupdate", "compositionend"]) {
+    term.element.addEventListener(type, (e) => {
+      if (e.target !== field) return;
+      if (mods.ctrl || mods.alt || Date.now() <= swallowUntil) { resync(); return; }  // the CTRL/ALT code above has it
+      if (type === "keydown") {
+        // A real key (not 229, "the keyboard is composing"): xterm sends it. Enter and Ctrl+C make
+        // xterm empty the field, and a real Backspace leaves the field's last character behind.
+        if (e.keyCode !== 229 && !e.isComposing) {
+          if (e.key === "Backspace" && !e.ctrlKey && !e.altKey) field.value = chars(field.value).slice(0, -1).join("");
+          resync();
+          return;
+        }
+        e.stopPropagation();  // xterm's own 229 handling is the one that resends words
+        return;
+      }
+      e.stopPropagation();
+      if (type === "beforeinput") before = field.value;
+      else if (type === "input" || type === "compositionend") sendEdit();
+    }, true);
+  }
+  // xterm empties the field when it loses focus.
+  term.element.addEventListener("focusin", resync);
+  term.element.addEventListener("focusout", resync);
+}
+
 // --- copy and paste ---------------------------------------------------------
 // Copy: select text (it is copied when you let go), Ctrl+Shift+C, Ctrl+C while something is
 // selected, or the Copy button. In tmux (agents), drag to select; tmux sends the text back as
