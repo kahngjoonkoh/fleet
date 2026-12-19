@@ -22,7 +22,7 @@ import jinja2
 import markupsafe
 from aiohttp import web
 
-from . import md, store
+from . import md, shares, store
 
 HERE = Path(__file__).parent
 COOKIE = "__Host-fleet_session"  # __Host- makes browsers require Secure, Path=/ and no Domain
@@ -35,6 +35,8 @@ FLEETD_SOCK = os.environ.get("FLEETD_SOCK", "/run/fleet/fleetd.sock")
 # Devices tab: CPU, memory, disk and GPUs only when installed with --show-hardware.
 SHOW_HARDWARE = os.environ.get("FLEET_SHOW_HARDWARE") == "1"
 VERSION = os.environ.get("FLEET_VERSION", "dev")
+# Share links are downloaded from here: fleet-share, at an address with no Cloudflare login. Unset, no sharing.
+SHARE_ORIGIN = os.environ.get("FLEET_SHARE_ORIGIN", "").rstrip("/")
 INSTALL_URL = os.environ.get("FLEET_INSTALL_URL", "https://raw.githubusercontent.com/kahngjoonkoh/fleet/main/install.sh")
 CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; "
        "manifest-src 'self'; worker-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
@@ -218,7 +220,7 @@ def cache_control(request):
     Other pages: kept but rechecked every time, which still lets back and forward be instant."""
     if request.path.startswith("/static/"):
         return "public, max-age=31536000, immutable" if request.query.get("v") == STATIC_V else "no-cache"
-    if request.path in ("/settings/users", "/login") or request.path.startswith("/settings/users/"):
+    if request.path in ("/settings/users", "/login", "/files/share", "/settings/shares") or request.path.startswith("/settings/users/"):
         return "no-store"
     return "private, no-cache"
 
@@ -1105,6 +1107,7 @@ def files_url(view, device, path, **extra):
 
 
 templates.globals["files_url"] = files_url
+templates.globals["sharing"] = bool(SHARE_ORIGIN)
 
 
 async def fleetd_files(endpoint, device, **params):
@@ -1364,6 +1367,156 @@ async def file_action(request):
     redirect(files_url("view" if form.get("view") == "1" else "", device, result["path"]))
 
 
+# Share links: a copy taken now, kept on the hub, downloaded from fleet-share at its own address
+# (no Cloudflare login there) with a password. See shares.py and share.py.
+SHARE_DAYS = (1, 7, 30)
+
+
+def require_sharing(request):
+    require_owner(request)
+    if not SHARE_ORIGIN:
+        raise web.HTTPNotFound(text="Share links aren't set up on this hub (fleet install --hub --share-origin https://...).")
+
+
+async def share_page(request):
+    require_sharing(request)
+    device, path = files_target(request)
+    st = await fleetd_files("/files/stat", device, path=path)
+    if "error" in st:
+        raise web.HTTPNotFound(text=st["error"])
+    return render(request, "share_new.html", tab="files", device=device, st=st, days=SHARE_DAYS,
+                  crumbs=crumbs(st["path"]))
+
+
+async def create_share(request):
+    require_sharing(request)
+    form = await request.post()
+    device, path = form.get("device", ""), form.get("path", "")
+    if device and not DEVICE_NAME.match(device):
+        raise web.HTTPNotFound()
+    require_mine(request, device)
+    st = await fleetd_files("/files/stat", device, path=path)
+    if "error" in st:
+        raise web.HTTPNotFound(text=st["error"])
+    days = int(form.get("days", "7")) if form.get("days", "7") in {str(d) for d in SHARE_DAYS} else 7
+    limit = form.get("max", "").strip()
+    max_downloads = int(limit) if limit.isdigit() and 0 < int(limit) <= 10000 else None
+    password = form.get("password", "").strip() or shares.new_password()
+    if len(password) < 6:
+        return render(request, "share_new.html", status=400, tab="files", device=device, st=st, days=SHARE_DAYS,
+                      crumbs=crumbs(st["path"]), error="Use at least 6 characters, or leave it empty for a generated one.")
+    code, now = shares.new_code(), int(time.time())
+    name = (st["name"] if st["path"] != "~" else "home") + (".zip" if st["dir"] else "")
+    shares.folder(code).mkdir(parents=True)
+    hashed = await asyncio.get_running_loop().run_in_executor(None, shares.hash_password, password)
+    meta = {"name": name, "size": 0 if st["dir"] else st["size"], "kind": "zip" if st["dir"] else "file",
+            "source": f"{device or request['user']['hub']}:{st['path']}", "owner": request["user"]["email"],
+            "password": hashed, "created": now, "expires": now + days * 86400, "max_downloads": max_downloads,
+            "status": "copying"}
+    shares.write_meta(code, meta)
+    task = asyncio.create_task(copy_share(code, device, st))
+    request.app["share_copies"].add(task)
+    task.add_done_callback(request.app["share_copies"].discard)
+    store.audit(request.app["db"], request["user"]["email"], "share-create",
+                f"{meta['source']} as {code}, {days}d{f', {max_downloads} downloads' if max_downloads else ''}", client_ip(request))
+    return render(request, "shares.html", section="shares", shares=visible_shares(request), now=now,
+                  created={"code": code, "link": f"{SHARE_ORIGIN}/s/{code}", "password": password, "name": name})
+
+
+async def copy_share(code, device, st):
+    """Copy the file (or the folder, as a zip) into the share's folder. The link works once it's done."""
+    folder = shares.folder(code)
+    part = folder / "blob.part"
+    endpoint, params = ("/files/zip", {"path": st["path"]}) if st["dir"] else \
+        ("/files/read", {"path": st["path"], "offset": "0", "limit": str(st["size"])})
+    if device:
+        params["device"] = device
+    error = None
+    try:
+        async with aiohttp.ClientSession(connector=aiohttp.UnixConnector(FLEETD_SOCK),
+                                         timeout=aiohttp.ClientTimeout(total=None, sock_read=300)) as session:
+            async with session.get("http://fleetd" + endpoint, params=params) as r:
+                if r.status != 200:
+                    raise OSError((await r.json()).get("error", "Can't read it."))
+                with open(part, "wb") as f:
+                    async for chunk in r.content.iter_chunked(1 << 20):
+                        f.write(chunk)
+        os.replace(part, folder / "blob")
+    except (aiohttp.ClientError, OSError, TimeoutError, ValueError) as e:
+        error = str(e) or type(e).__name__
+        part.unlink(missing_ok=True)
+    meta = shares.read_meta(code)
+    if meta is None:  # deleted while copying
+        return
+    meta["status"] = "failed" if error else "ready"
+    meta["error"] = error
+    if not error:
+        meta["size"] = (folder / "blob").stat().st_size
+    shares.write_meta(code, meta)
+
+
+def visible_shares(request):
+    """Your own share links; an admin sees everyone's."""
+    user = request["user"]
+    return [s for s in shares.all_shares() if user["is_admin"] or s.get("owner") == user["email"]]
+
+
+async def shares_page(request):
+    require_sharing(request)
+    return render(request, "shares.html", section="shares", shares=visible_shares(request), now=int(time.time()))
+
+
+async def share_action(request):
+    require_sharing(request)
+    code, action = request.match_info["code"], request.match_info["action"]
+    meta = shares.read_meta(code) if shares.CODE.match(code) else None
+    if meta is None or not (request["user"]["is_admin"] or meta.get("owner") == request["user"]["email"]):
+        raise web.HTTPNotFound()
+    if action == "revoke":
+        meta["revoked"] = int(time.time())
+        shares.write_meta(code, meta)
+        remove_share_copy(code)
+    else:
+        remove_share(code)
+    store.audit(request.app["db"], request["user"]["email"], "share-" + action, f"{code} ({meta['source']})", client_ip(request))
+    redirect("/settings/shares")
+
+
+def remove_share_copy(code):
+    for name in ("blob", "blob.part"):
+        (shares.folder(code) / name).unlink(missing_ok=True)
+
+
+def remove_share(code):
+    folder = shares.folder(code)
+    for f in folder.iterdir():
+        f.unlink(missing_ok=True)
+    folder.rmdir()
+
+
+async def tidy_shares(app):
+    """Free the space of links that can't be used any more; forget them a week later."""
+    while True:
+        try:
+            now = time.time()
+            for s in shares.all_shares():
+                ended = s.get("revoked") or (s.get("expires") if s.get("expires", now) <= now else None) or \
+                    (s["state"].get("last") if s.get("max_downloads") and s["state"].get("downloads", 0) >= s["max_downloads"] else None)
+                if s.get("status") == "failed":
+                    ended = s.get("created")
+                if s.get("status") == "copying" and not app["share_copies"] and now - s.get("created", now) > 600:
+                    meta = shares.read_meta(s["code"])  # fleet-web restarted mid-copy
+                    shares.write_meta(s["code"], meta | {"status": "failed", "error": "Fleet restarted while copying it."})
+                    ended = s.get("created")
+                if ended:
+                    remove_share_copy(s["code"])
+                    if now - ended > 7 * 86400:
+                        remove_share(s["code"])
+        except OSError as e:
+            print(f"tidy_shares: {e}", flush=True)
+        await asyncio.sleep(600)
+
+
 async def terminal_page(request):
     require_owner(request)
     device, agent, tmux = terminal_target(request)
@@ -1440,10 +1593,11 @@ def make_app():
     app["throttle"] = Throttle()
     app["digesting"], app["digested"], app["last_digest"] = set(), {}, {}
     app["removing"], app["remove_error"] = set(), {}  # agents being saved, then removed; why one wasn't
+    app["share_copies"] = set()
 
     async def background(app):
         tasks = [asyncio.create_task(watch_updates(app)), asyncio.create_task(watch_idle(app)),
-                 asyncio.create_task(warm_cache(app))]
+                 asyncio.create_task(warm_cache(app))] + ([asyncio.create_task(tidy_shares(app))] if SHARE_ORIGIN else [])
         yield
         for task in tasks:
             task.cancel()
@@ -1487,6 +1641,10 @@ def make_app():
     app.router.add_get("/files/zip", file_zip)
     app.router.add_post("/files/write", file_write)
     app.router.add_post("/files/{action:mkdir|rename|delete}", file_action)
+    app.router.add_get("/files/share", share_page)
+    app.router.add_post("/files/share", create_share)
+    app.router.add_get("/settings/shares", shares_page)
+    app.router.add_post(r"/settings/shares/{code}/{action:revoke|delete}", share_action)
     app.router.add_get("/terminal", terminal_page)
     app.router.add_get("/terminal/ws", terminal_socket)
     app.router.add_get("/manifest.webmanifest", manifest)

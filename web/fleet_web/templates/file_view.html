@@ -9,6 +9,7 @@
 </div>
 <div class="files-tools">
   <a class="button primary small-btn" href="{{ files_url('raw', device, st.path, dl='1') }}" download>Download</a>
+  {% if sharing %}<a class="button small-btn" href="{{ files_url('share', device, st.path) }}">Share</a>{% endif %}
   {% if st.text and not truncated %}<a class="button small-btn" href="{{ files_url('edit', device, st.path) }}">Edit</a>{% endif %}
   {% if kind == "markdown" %}<a class="button small-btn" href="{% if source %}{{ files_url('view', device, st.path) }}{% else %}{{ files_url('view', device, st.path, source='1') }}{% endif %}">{{ "Rendered" if source else "Source" }}</a>{% endif %}
   {% if kind in ("image", "pdf", "video", "audio", "text") %}<a class="button small-btn" href="{{ files_url('raw', device, st.path) }}" target="_blank" rel="noopener">Open</a>{% endif %}

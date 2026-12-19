@@ -33,6 +33,7 @@
     </form>
   </details>
   <a class="button small-btn" href="{{ files_url('zip', device, path) }}" download>Download .zip</a>
+  {% if sharing %}<a class="button small-btn" href="{{ files_url('share', device, path) }}">Share</a>{% endif %}
   <details class="menu files-more">
     <summary aria-label="More">⋯</summary>
     <div class="menu-panel">

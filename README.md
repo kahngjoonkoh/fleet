@@ -74,6 +74,27 @@ ssh connection Fleet already uses. Uploads go in 32 MB pieces, so a tunnel's lim
 doesn't limit the file. A dropped connection is retried, and uploading the same file again within 3
 days continues it.
 
+### Share links
+
+Share a file or folder with someone who has no Fleet account: Share, on a file or folder, makes a
+link and a password (yours, or one Fleet makes), working for 1, 7 or 30 days, optionally for a number
+of downloads. Fleet copies it to the hub when you share it (a folder as a zip), so the link keeps
+working while that device is off and later changes aren't shared. Settings → Shares lists your links
+with their downloads, and turns one off.
+
+The links are served by a second container, `fleet-share`, at its own address, because fleet-web's
+address usually sits behind a login (Cloudflare Access or similar) that the person you share with
+can't pass. fleet-share gets the shared copies read-only and nothing else of Fleet's: no fleetd
+socket, no database, no sign-in. It only shows the password page and sends the file, and stops a link
+taking passwords for an hour after 10 wrong ones. To turn it on:
+
+```sh
+./install.sh --hub --share-origin https://share.example.com
+```
+
+and point that hostname at `http://fleet-share:8080` on the same Docker network, with no login in
+front of it. Without `--share-origin`, there's no Share button.
+
 ## Projects and the brain
 
 The brain is one database of small linked notes shared by every project: decisions and what they

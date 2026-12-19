@@ -13,8 +13,11 @@ services:
     environment:
       FLEET_PUBLIC_ORIGIN: ${FLEET_PUBLIC_ORIGIN:?run ./install.sh --hub --origin https://...}
       FLEET_SHOW_HARDWARE: ${FLEET_SHOW_HARDWARE:-0}
+      FLEET_SHARE_ORIGIN: ${FLEET_SHARE_ORIGIN:-}
     volumes:
       - fleet-web-data:/data
+      - fleet-shares:/shares               # copies of shared files; fleet-web writes them
+      - fleet-share-state:/share-state:ro  # download counts, kept by fleet-share
       # fleetd's socket on this host; fleet-web joins the owner's group to use it.
       - ${FLEET_STATE_DIR:?run ./install.sh --hub}:/run/fleet:ro
     group_add: ["${FLEET_GID:?run ./install.sh --hub}"]
@@ -24,8 +27,31 @@ services:
     security_opt: [no-new-privileges:true]
     mem_limit: 256m
     networks: [proxy]
+  # fleet-share: the public side of share links (password page and download), at FLEET_SHARE_ORIGIN.
+  # Point a tunnel hostname with no Cloudflare login at http://fleet-share:8080. It gets the shared
+  # copies read-only and nothing else of Fleet's: no fleetd socket, no database, no sign-in.
+  fleet-share:
+    image: fleet-web:local   # built by fleet-web above
+    pull_policy: never
+    depends_on: [fleet-web]
+    container_name: fleet-share
+    restart: unless-stopped
+    command: ["python", "-m", "fleet_web.share"]
+    environment:
+      FLEET_SHARE_ORIGIN: ${FLEET_SHARE_ORIGIN:-}
+    volumes:
+      - fleet-shares:/shares:ro
+      - fleet-share-state:/share-state
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 128m
+    networks: [proxy]
 volumes:
   fleet-web-data:
+  fleet-shares:
+  fleet-share-state:
 networks:
   proxy:
     external: true

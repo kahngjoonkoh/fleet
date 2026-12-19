@@ -3,7 +3,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 COPY requirements.txt /tmp/requirements.txt
 RUN pip install --no-cache-dir -r /tmp/requirements.txt \
  && useradd --uid 10001 --no-create-home --shell /usr/sbin/nologin fleet \
- && mkdir /data && chown fleet:fleet /data
+ && mkdir /data /shares /share-state && chown fleet:fleet /data /shares /share-state
 COPY fleet_web /app/fleet_web
 ARG FLEET_VERSION=dev
 ENV FLEET_VERSION=$FLEET_VERSION

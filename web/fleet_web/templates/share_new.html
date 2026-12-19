@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+{% block title %}Share {{ st.name }} · Fleet{% endblock %}
+{% block content %}
+<div class="files-head">
+  <nav class="crumbs" aria-label="Folder">
+    {% if device %}<span class="pill">{{ device }}</span>{% endif %}
+    {% for label, p in crumbs %}{% if not loop.first and p != "/" %}<span class="sep">/</span>{% endif %}{% if loop.last %}<strong>{{ label }}</strong>{% else %}<a href="{{ files_url('', device, p) }}">{{ label }}</a>{% endif %}{% endfor %}
+  </nav>
+</div>
+<form class="card narrow" method="post" action="/files/share">
+  <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="device" value="{{ device }}">
+  <input type="hidden" name="path" value="{{ st.path }}">
+  <h1>Share {{ "folder" if st.dir else "file" }}</h1>
+  <p class="muted">Anyone with the link and the password can download {% if st.dir %}this folder as a .zip{% else %}it ({{ st.size | size }}){% endif %}, without a Fleet account.
+  Fleet keeps a copy on the hub, taken now: later changes aren't shared, and the link works while {{ device or "this device" }} is off.</p>
+  {% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
+  <label>Password <span class="hint">empty: Fleet makes one</span><input type="text" name="password" minlength="6" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+  <label>Works for
+    <select name="days">{% for d in days %}<option value="{{ d }}"{% if d == 7 %} selected{% endif %}>{{ d }} day{{ "s" if d > 1 }}</option>{% endfor %}</select></label>
+  <label>Downloads allowed <span class="hint">empty: no limit</span><input type="number" name="max" min="1" max="10000" inputmode="numeric"></label>
+  <button class="primary">Create link</button>
+</form>
+{% endblock %}

@@ -144,7 +144,7 @@ def read_env(path):
     return env
 
 
-def install_hub(repo, origin, show_hardware, version):
+def install_hub(repo, origin, show_hardware, version, share_origin=None):
     if not shutil.which("docker"):
         fail("the hub runs fleet-web in Docker, and docker isn't installed")
     env_path = repo / ".env"
@@ -159,6 +159,8 @@ def install_hub(repo, origin, show_hardware, version):
     if show_hardware is not None:
         env["FLEET_SHOW_HARDWARE"] = "1" if show_hardware else "0"
     env.setdefault("FLEET_SHOW_HARDWARE", "0")
+    if share_origin is not None:
+        env["FLEET_SHARE_ORIGIN"] = share_origin.rstrip("/")
     env_path.write_text("# Written by `fleet install --hub`.\n" + "".join(f"{k}={v}\n" for k, v in env.items()))
     if run("docker", "network", "inspect", env["FLEET_NETWORK"], check=False, capture=True).returncode:
         run("docker", "network", "create", env["FLEET_NETWORK"], capture=True)
@@ -166,6 +168,8 @@ def install_hub(repo, origin, show_hardware, version):
     run("docker", "compose", "up", "-d", "--build", "--quiet-pull", cwd=repo)
     say(f"fleet-web is up. Point your tunnel's {env['FLEET_PUBLIC_ORIGIN']} at "
         f"http://fleet-web:8080 on the Docker network {env['FLEET_NETWORK']}.")
+    if env.get("FLEET_SHARE_ORIGIN"):
+        say(f"share links: point {env['FLEET_SHARE_ORIGIN']} at http://fleet-share:8080, with no login in front of it.")
     say("first time? create your account with: fleet admin create you@example.com")
 
 
@@ -177,7 +181,7 @@ def cmd_install(args):
         HUB_FILE.write_text("This machine is Fleet's hub.\n")
     install_fleetd(version, repo)
     if args.hub:
-        install_hub(repo, args.origin, args.show_hardware, version)
+        install_hub(repo, args.origin, args.show_hardware, version, args.share_origin)
 
 
 def cmd_status(args):
@@ -304,6 +308,8 @@ def main():
     i.add_argument("--hub", action="store_true", help="also run fleet-web on this machine")
     i.add_argument("--repo", help="the Fleet checkout (default: found from the current directory)")
     i.add_argument("--origin", help="public address of fleet-web, e.g. https://fleet.example.com")
+    i.add_argument("--share-origin", help="public address of fleet-share for share links, with no login in front, "
+                   "e.g. https://share.example.com (empty turns sharing off)")
     i.add_argument("--show-hardware", action=argparse.BooleanOptionalAction, default=None,
                    help="show CPU, memory, disk and GPUs on the Devices tab (remembered; default off)")
     i.set_defaults(func=cmd_install)

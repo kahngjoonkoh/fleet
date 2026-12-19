@@ -1,0 +1,47 @@
+{% extends "settings.html" %}
+{% block title %}Shares · Fleet{% endblock %}
+{% block section %}
+{% if created %}
+<section class="card notice" role="status">
+  <p><strong>Link created for {{ created.name }}.</strong> It works once the copy finishes (refresh this page).</p>
+  <p>Link: <code class="secret">{{ created.link }}</code></p>
+  <p>Password, shown only now: <code class="secret">{{ created.password }}</code></p>
+  <p class="muted small">Send the password separately from the link if you can.</p>
+</section>
+{% endif %}
+<p class="muted">Links you've shared from Files{% if user.is_admin %}, and everyone else's{% endif %}. Ended links are kept here for a week, without their copy.</p>
+{% if shares %}
+<div class="table-wrap">
+<table>
+  <thead><tr><th>File</th><th>From</th><th>Status</th><th>Downloads</th><th>Until</th>{% if user.is_admin %}<th>By</th>{% endif %}<th></th></tr></thead>
+  <tbody>
+  {% for s in shares %}
+  {% set used = s.state.downloads or 0 %}
+  <tr>
+    <td>{{ s.name }}<br><span class="muted small">{{ s.size | size }} · /s/{{ s.code }}</span></td>
+    <td class="small">{{ s.source }}</td>
+    <td>{% if s.revoked %}<span class="tag off">Turned off</span>
+        {% elif s.status == "copying" %}<span class="tag wait">Copying</span>
+        {% elif s.status == "failed" %}<span class="tag off" title="{{ s.error }}">Copy failed</span>
+        {% elif s.expires <= now %}<span class="tag off">Expired</span>
+        {% elif s.max_downloads and used >= s.max_downloads %}<span class="tag off">Used up</span>
+        {% else %}<span class="tag on">Live</span>{% endif %}</td>
+    <td>{{ used }}{% if s.max_downloads %} / {{ s.max_downloads }}{% endif %}{% if s.state.last %}<br><span class="muted small">last {{ s.state.last | when }}</span>{% endif %}</td>
+    <td class="small">{{ s.expires | when }}</td>
+    {% if user.is_admin %}<td class="small">{{ s.owner | email }}</td>{% endif %}
+    <td>{% if not s.revoked and s.status != "failed" and s.expires > now %}
+      <form method="post" action="/settings/shares/{{ s.code }}/revoke" class="inline-form" data-confirm="Turn off this link? It can't be turned back on.">
+        <input type="hidden" name="csrf" value="{{ csrf }}"><button class="link danger-text">Turn off</button></form>
+      {% else %}
+      <form method="post" action="/settings/shares/{{ s.code }}/delete" class="inline-form">
+        <input type="hidden" name="csrf" value="{{ csrf }}"><button class="link">Remove</button></form>
+      {% endif %}</td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+{% else %}
+<p class="muted">Nothing shared yet. Open a file or folder in Files and choose Share.</p>
+{% endif %}
+{% endblock %}
