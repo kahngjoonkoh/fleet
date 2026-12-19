@@ -181,8 +181,10 @@ async def show(request):
 
 async def unlock(request):
     code = request.match_info["code"]
-    origin = request.headers.get("Origin", "")
-    if ORIGIN and origin != ORIGIN:
+    # Under "Referrer-Policy: no-referrer" browsers send "Origin: null" even from this site's own form,
+    # so this page uses same-origin, and Sec-Fetch-Site (set by the browser) is checked first.
+    site, origin = request.headers.get("Sec-Fetch-Site"), request.headers.get("Origin", "")
+    if site not in (None, "same-origin") or (site is None and ORIGIN and origin != ORIGIN):
         raise web.HTTPForbidden(text="Cross-site request refused.")
     if not shares.CODE.match(code):
         return gone(request)
@@ -255,7 +257,7 @@ async def headers(request, handler):
     except web.HTTPException as e:
         response = e
     response.headers.update({"Content-Security-Policy": CSP, "X-Content-Type-Options": "nosniff",
-                             "Referrer-Policy": "no-referrer", "X-Robots-Tag": "noindex, nofollow",
+                             "Referrer-Policy": "same-origin", "X-Robots-Tag": "noindex, nofollow",
                              "X-Frame-Options": "DENY"})
     response.headers.setdefault("Cache-Control", "no-store")
     if isinstance(response, web.HTTPException):
