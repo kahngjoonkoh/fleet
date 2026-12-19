@@ -837,7 +837,70 @@ def brain_write(args):
     return {"data": data}
 
 
-ACTIONS = {"list": list_agents, "options": options, "create": create, "start": start, "stop": stop, "remove": remove,
+# Claude Code's Remote Control stops retrying for good after about 30 minutes without its server, and
+# only /remote-control in the session brings it back. These are the lines it prints about it; the
+# latest one in the pane is the session's state.
+RC_DOWN = re.compile(r"Remote Control (disconnected|failed)|Remote Control isn't connected")
+RC_UP = re.compile(r"/remote-control is active|Remote Control (connected|active|reconnected)")
+RC_RETRY = 600  # seconds between two reconnects of the same agent, if the first didn't take
+
+
+def _online(host="api.anthropic.com"):
+    try:
+        socket.create_connection((host, 443), timeout=5).close()
+        return True
+    except OSError:
+        return False
+
+
+def rc_heal(_args=None):
+    """Reconnects Remote Control on agents where it gave up, by typing /remote-control into them: only
+    once the network is back, while the agent is idle (no command running, conversation quiet for a
+    minute) and nothing is half-typed at its prompt, at most once per RC_RETRY per agent."""
+    healed, online = [], None
+    records = [r for r in _records() if r["type"] == "claude" and r.get("remote_control")]
+    units = _units([r["name"] for r in records])
+    for r in records:
+        name, u = r["name"], units.get(r["name"], {})
+        pid = _int(u.get("MainPID"))
+        if u.get("ActiveState") != "active" or not pid:
+            continue
+        sock = os.path.join(DIR, name + ".sock")
+        code, text, _ = _run(f"/proc/{pid}/exe", "-S", sock, "capture-pane", "-p", "-t", name, "-S", "-60", timeout=5)
+        if code:
+            continue
+        lines = text.splitlines()
+        state = [bool(RC_DOWN.search(line)) for line in lines if RC_DOWN.search(line) or RC_UP.search(line)]
+        if not state or not state[-1]:
+            continue
+        prompts = [line for line in lines if line.lstrip().startswith("❯")]
+        if not prompts or prompts[-1].strip() != "❯":
+            continue  # something is typed (or no prompt is showing): leave it to the person
+        pane = _pane(r, pid)
+        if not pane or pane["dead"] or pane["busy"]:
+            continue
+        if time.time() - (_conversation_time(r) or 0) < 60:
+            continue
+        marker = _path(name, ".rcheal")
+        try:
+            if time.time() - os.path.getmtime(marker) < RC_RETRY:
+                continue
+        except OSError:
+            pass
+        if online is None:
+            online = _online()
+        if not online:
+            break
+        tmux = [f"/proc/{pid}/exe", "-S", sock, "send-keys", "-t", name]
+        if _run(*tmux, "-l", "/remote-control", timeout=5)[0] == 0:
+            time.sleep(0.5)
+            _run(*tmux, "Enter", timeout=5)
+            _write(marker, "")
+            healed.append(name)
+    return {"healed": healed}
+
+
+ACTIONS = {"list": list_agents, "rc_heal": rc_heal, "options": options, "create": create, "start": start, "stop": stop, "remove": remove,
            "sleep": sleep, "wake": wake, "pin": pin, "settings": settings, "rename": rename, "paths": paths, "folder": folder, "transcript": transcript,
            "instructions": instructions, "brain_write": brain_write}
 

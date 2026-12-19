@@ -50,6 +50,9 @@ others. Open it from the tab to work in it; closing the page only detaches.
 - Start, and a reboot if "Start again after a reboot" is on, resume where it left off: Claude Code
   and Pi reopen the agent's own conversation.
 - When memory runs out, the kernel stops an agent before fleetd or sshd.
+- With Remote control on, a Claude Code agent whose Remote Control gave up (it stops retrying after
+  about 30 minutes offline) is reconnected once the network is back: fleetd types `/remote-control`
+  into it, but only while it's idle and nothing is typed at its prompt.
 - Without linger (above), agents stop when you log out of that machine.
 - Its files are in `~/.local/state/fleet/agents/`. Without Fleet, `ssh` there and run
   `tmux -S ~/.local/state/fleet/agents/NAME.sock attach`.

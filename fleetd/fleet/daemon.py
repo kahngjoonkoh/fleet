@@ -737,6 +737,18 @@ async def serve_brain(owner=None):
     _brain_sites[owner] = runner
 
 
+async def keep_remote_control():
+    """Every two minutes, reconnects Remote Control on this machine's agents where it gave up (agents.rc_heal)."""
+    while True:
+        await asyncio.sleep(120)
+        try:
+            result = await asyncio.to_thread(agents.run_action, "rc_heal", {})
+            if result.get("healed"):
+                print(f"Remote Control reconnected: {', '.join(result['healed'])}", flush=True)
+        except Exception as e:  # never let the loop die
+            print(f"rc_heal: {e}", flush=True)
+
+
 async def keep_forwards():
     """One brain forward per device in config.toml, following additions and removals, each to its
     owner's brain socket (started here when a new person's seat appears)."""
@@ -963,6 +975,7 @@ def main():
         # Group-writable so fleet-web, which joins this user's group, can connect; nobody else can.
         os.chmod(SOCKET, 0o660)
         brain_runner = forwards = None
+        rc_watch = asyncio.create_task(keep_remote_control())
         if HUB_FILE.exists():
             # Agents here read brains on this socket, and on other devices through its ssh forwards.
             # Only this user can connect.
@@ -973,6 +986,7 @@ def main():
         for sig in (signal.SIGTERM, signal.SIGINT):
             asyncio.get_running_loop().add_signal_handler(sig, stop.set)
         await stop.wait()
+        rc_watch.cancel()
         if brain_runner:
             forwards.cancel()
             for runner_ in _brain_sites.values():
