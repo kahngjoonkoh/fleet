@@ -1369,7 +1369,10 @@ async def file_action(request):
 
 # Share links: a copy taken now, kept on the hub, downloaded from fleet-share at its own address
 # (no Cloudflare login there) with a password. See shares.py and share.py.
-SHARE_DAYS = (1, 7, 30)
+SHARE_DAYS = (1, 7, 30)  # the first is the default
+# A link without a password always ends: within OPEN_MAX_DAYS, and after at most OPEN_MAX_DOWNLOADS
+# downloads (OPEN_DOWNLOADS when none is given).
+OPEN_MAX_DAYS, OPEN_DOWNLOADS, OPEN_MAX_DOWNLOADS = shares.OPEN_MAX_SECONDS // 86400, 10, shares.OPEN_MAX_DOWNLOADS
 
 
 def require_sharing(request):
@@ -1384,7 +1387,7 @@ async def share_page(request):
     st = await fleetd_files("/files/stat", device, path=path)
     if "error" in st:
         raise web.HTTPNotFound(text=st["error"])
-    return render(request, "share_new.html", tab="files", device=device, st=st, days=SHARE_DAYS,
+    return render(request, "share_new.html", tab="files", device=device, st=st, days=SHARE_DAYS, open_limits=(OPEN_MAX_DAYS, OPEN_DOWNLOADS, OPEN_MAX_DOWNLOADS),
                   crumbs=crumbs(st["path"]))
 
 
@@ -1398,17 +1401,21 @@ async def create_share(request):
     st = await fleetd_files("/files/stat", device, path=path)
     if "error" in st:
         raise web.HTTPNotFound(text=st["error"])
-    days = int(form.get("days", "7")) if form.get("days", "7") in {str(d) for d in SHARE_DAYS} else 7
+    days = int(form["days"]) if form.get("days") in {str(d) for d in SHARE_DAYS} else SHARE_DAYS[0]
     limit = form.get("max", "").strip()
     max_downloads = int(limit) if limit.isdigit() and 0 < int(limit) <= 10000 else None
-    password = form.get("password", "").strip() or shares.new_password()
-    if len(password) < 6:
-        return render(request, "share_new.html", status=400, tab="files", device=device, st=st, days=SHARE_DAYS,
+    open_link = form.get("open") == "1"
+    if open_link:
+        days = min(days, OPEN_MAX_DAYS)
+        max_downloads = min(max_downloads or OPEN_DOWNLOADS, OPEN_MAX_DOWNLOADS)
+    password = None if open_link else form.get("password", "").strip() or shares.new_password()
+    if password is not None and len(password) < 6:
+        return render(request, "share_new.html", status=400, tab="files", device=device, st=st, days=SHARE_DAYS, open_limits=(OPEN_MAX_DAYS, OPEN_DOWNLOADS, OPEN_MAX_DOWNLOADS),
                       crumbs=crumbs(st["path"]), error="Use at least 6 characters, or leave it empty for a generated one.")
-    code, now = shares.new_code(), int(time.time())
+    code, now = shares.new_code(open_link), int(time.time())
     name = (st["name"] if st["path"] != "~" else "home") + (".zip" if st["dir"] else "")
     shares.folder(code).mkdir(parents=True)
-    hashed = await asyncio.get_running_loop().run_in_executor(None, shares.hash_password, password)
+    hashed = None if open_link else await asyncio.get_running_loop().run_in_executor(None, shares.hash_password, password)
     meta = {"name": name, "size": 0 if st["dir"] else st["size"], "kind": "zip" if st["dir"] else "file",
             "source": f"{device or request['user']['hub']}:{st['path']}", "owner": request["user"]["email"],
             "password": hashed, "created": now, "expires": now + days * 86400, "max_downloads": max_downloads,
@@ -1418,7 +1425,7 @@ async def create_share(request):
     request.app["share_copies"].add(task)
     task.add_done_callback(request.app["share_copies"].discard)
     store.audit(request.app["db"], request["user"]["email"], "share-create",
-                f"{meta['source']} as {code}, {days}d{f', {max_downloads} downloads' if max_downloads else ''}", client_ip(request))
+                f"{meta['source']} as {code[:10]}…, {days}d{', no password' if open_link else ''}{f', {max_downloads} downloads' if max_downloads else ''}", client_ip(request))
     return render(request, "shares.html", section="shares", shares=visible_shares(request), now=now,
                   created={"code": code, "link": f"{SHARE_ORIGIN}/s/{code}", "password": password, "name": name})
 
@@ -1478,7 +1485,7 @@ async def share_action(request):
         remove_share_copy(code)
     else:
         remove_share(code)
-    store.audit(request.app["db"], request["user"]["email"], "share-" + action, f"{code} ({meta['source']})", client_ip(request))
+    store.audit(request.app["db"], request["user"]["email"], "share-" + action, f"{code[:10]}{'…' if len(code) > 10 else ''} ({meta['source']})", client_ip(request))
     redirect("/settings/shares")
 
 

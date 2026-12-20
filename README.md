@@ -77,8 +77,10 @@ days continues it.
 ### Share links
 
 Share a file or folder with someone who has no Fleet account: Share, on a file or folder, makes a
-link and a password (yours, or one Fleet makes), working for 1, 7 or 30 days, optionally for a number
-of downloads. Fleet copies it to the hub when you share it (a folder as a zip), so the link keeps
+link and a password (yours, or one Fleet makes), working for 1 day (or 7 or 30), optionally for a number
+of downloads. Or, with No password, a link anyone who has it can use: its code is 32 characters
+instead of 10, so it can only be copied, not guessed, and it always ends: within 7 days and after
+10 downloads, or fewer if you choose (at most 100). Fleet copies it to the hub when you share it (a folder as a zip), so the link keeps
 working while that device is off and later changes aren't shared. Settings → Shares lists your links
 with their downloads, and turns one off.
 

@@ -5,8 +5,12 @@
 <section class="card notice" role="status">
   <p><strong>Link created for {{ created.name }}.</strong> It works once the copy finishes (refresh this page).</p>
   <p>Link: <code class="secret">{{ created.link }}</code></p>
+  {% if created.password %}
   <p>Password, shown only now: <code class="secret">{{ created.password }}</code></p>
   <p class="muted small">Send the password separately from the link if you can.</p>
+  {% else %}
+  <p class="muted small">No password: anyone who has this link can download it until it ends. Copy it whole.</p>
+  {% endif %}
 </section>
 {% endif %}
 <p class="muted">Links you've shared from Files{% if user.is_admin %}, and everyone else's{% endif %}. Ended links are kept here for a week, without their copy.</p>
@@ -18,7 +22,7 @@
   {% for s in shares %}
   {% set used = s.state.downloads or 0 %}
   <tr>
-    <td>{{ s.name }}<br><span class="muted small">{{ s.size | size }} · /s/{{ s.code }}</span></td>
+    <td>{{ s.name }}<br><span class="muted small">{{ s.size | size }} · {% if s.code | length > 10 %}no password · /s/{{ s.code[:10] }}…{% else %}/s/{{ s.code }}{% endif %}</span></td>
     <td class="small">{{ s.source }}</td>
     <td>{% if s.revoked %}<span class="tag off">Turned off</span>
         {% elif s.status == "copying" %}<span class="tag wait">Copying</span>

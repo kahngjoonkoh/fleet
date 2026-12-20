@@ -15,8 +15,9 @@
   Fleet keeps a copy on the hub, taken now: later changes aren't shared, and the link works while {{ device or "this device" }} is off.</p>
   {% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
   <label>Password <span class="hint">empty: Fleet makes one</span><input type="text" name="password" minlength="6" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+  <label class="check"><input type="checkbox" name="open" value="1"> No password <span class="hint">anyone with the link can download; the link is longer, so it can't be guessed or typed from memory, only copied. It ends within {{ open_limits[0] }} days and after {{ open_limits[1] }} downloads unless you set fewer (at most {{ open_limits[2] }}).</span></label>
   <label>Works for
-    <select name="days">{% for d in days %}<option value="{{ d }}"{% if d == 7 %} selected{% endif %}>{{ d }} day{{ "s" if d > 1 }}</option>{% endfor %}</select></label>
+    <select name="days">{% for d in days %}<option value="{{ d }}"{% if loop.first %} selected{% endif %}>{{ d }} day{{ "s" if d > 1 }}</option>{% endfor %}</select></label>
   <label>Downloads allowed <span class="hint">empty: no limit</span><input type="number" name="max" min="1" max="10000" inputmode="numeric"></label>
   <button class="primary">Create link</button>
 </form>

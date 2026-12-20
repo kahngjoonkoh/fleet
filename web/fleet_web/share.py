@@ -166,9 +166,9 @@ async def show(request):
     code, t = request.match_info["code"], TEXT[lang(request)]
     if not shares.CODE.match(code):
         return gone(request)
-    if not unlocked(request, code):
-        return password_form(request, code)
     meta = shares.read_meta(code)
+    if not shares.is_open(code, meta) and not unlocked(request, code):
+        return password_form(request, code)
     why = shares.usable(meta, shares.read_state(code))
     if why == "copying":
         return page(request, f"<h1>{t['copying_h']}</h1><p>{t['copying']}</p>")
@@ -193,9 +193,9 @@ async def unlock(request):
         return password_form(request, code, "throttled", 429)
     form = await request.post()
     meta = shares.read_meta(code)
-    stored = meta["password"] if meta and not meta.get("revoked") else shares.DUMMY_HASH
+    stored = meta["password"] if meta and meta.get("password") and not meta.get("revoked") else shares.DUMMY_HASH
     ok = await asyncio.get_running_loop().run_in_executor(None, shares.check_password, form.get("password", "")[:200], stored)
-    if not ok or meta is None or meta.get("revoked"):
+    if not ok or meta is None or not meta.get("password") or meta.get("revoked"):
         throttle.fail(ip, code)
         return password_form(request, code, "wrong", 403)
     until = int(time.time()) + UNLOCK_FOR
@@ -207,9 +207,11 @@ async def unlock(request):
 
 async def download(request):
     code = request.match_info["code"]
-    if not shares.CODE.match(code) or not unlocked(request, code):
-        raise web.HTTPSeeOther(f"/s/{code}" if shares.CODE.match(code) else "/")
+    if not shares.CODE.match(code):
+        raise web.HTTPSeeOther("/")
     meta, state = shares.read_meta(code), shares.read_state(code)
+    if not shares.is_open(code, meta) and not unlocked(request, code):
+        raise web.HTTPSeeOther(f"/s/{code}")
     if shares.usable(meta, state):
         return gone(request)
     blob = shares.folder(code) / "blob"

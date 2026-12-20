@@ -20,15 +20,17 @@ from pathlib import Path
 
 SHARES = Path(os.environ.get("FLEET_SHARES_DIR", "/shares"))
 STATE = Path(os.environ.get("FLEET_SHARE_STATE_DIR", "/share-state"))
-# No 0/O, 1/l/I: codes get read aloud and retyped. 10 characters of 54 is about 57 bits.
+# No 0/O, 1/l/I: codes get read aloud and retyped. 10 characters of 54 is about 57 bits, for links with
+# a password. A link without one gets 32 (about 184 bits): only someone given the whole link can use it.
 ALPHABET = "23456789abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ"
-CODE = re.compile(rf"^[{ALPHABET}]{{10}}$")
+SHORT, LONG = 10, 32
+CODE = re.compile(rf"^[{ALPHABET}]{{{SHORT}}}$|^[{ALPHABET}]{{{LONG}}}$")
 N, R, P = 2 ** 15, 8, 1
 
 
-def new_code():
+def new_code(open_link=False):
     while True:
-        code = "".join(secrets.choice(ALPHABET) for _ in range(10))
+        code = "".join(secrets.choice(ALPHABET) for _ in range(LONG if open_link else SHORT))
         if not (SHARES / code).exists():
             return code
 
@@ -101,6 +103,17 @@ def usable(meta, state, now=None):
     if meta.get("max_downloads") and state.get("downloads", 0) >= meta["max_downloads"]:
         return "gone"
     return None
+
+
+OPEN_MAX_SECONDS, OPEN_MAX_DOWNLOADS = 7 * 86400, 100
+
+
+def is_open(code, meta):
+    """A link that needs no password: made without one, only ever with a long code, and only while it
+    has an end, both in time and in downloads (fleet-web sets both; this refuses one that hasn't)."""
+    return (bool(meta) and meta.get("password") is None and len(code) == LONG
+            and 0 < (meta.get("expires") or 0) - meta.get("created", 0) <= OPEN_MAX_SECONDS
+            and 0 < (meta.get("max_downloads") or 0) <= OPEN_MAX_DOWNLOADS)
 
 
 def all_shares():
